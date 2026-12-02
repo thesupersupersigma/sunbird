@@ -172,6 +172,10 @@ impl host::Host for Guest {
          })
    }
 
+   fn utc_offset(&mut self, at: u64) -> i32 {
+      crate::console::utc_offset(i64::try_from(at / 1000).unwrap_or(i64::MAX))
+   }
+
    fn defer(&mut self, tag: u32, id: u64) {
       let Some(session) = self.session.upgrade() else {
          return;
