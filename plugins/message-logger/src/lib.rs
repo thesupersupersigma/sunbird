@@ -1,6 +1,7 @@
 use std::{
    cell::RefCell,
    collections::{
+      BTreeSet,
       HashMap,
       HashSet,
    },
@@ -87,6 +88,14 @@ struct Options {
       default = true
    )]
    keep_deleted:         bool,
+   #[setting(
+      key = "collapseDeleted",
+      title = "Collapse deleted messages",
+      description = "Fold runs of deleted messages into one row that opens on click, like blocked \
+                     messages. Desktop only",
+      default = false
+   )]
+   collapse_deleted:     bool,
    #[setting(
       key = "logEdits",
       title = "Log edits",
@@ -176,6 +185,7 @@ enum Hook {
    Clear,
    Highlight,
    Parent,
+   Collapse,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -186,6 +196,10 @@ const SAVED: &str = "history:";
 const SAVED_LIMIT: usize = 512;
 const SAVED_CHARS: usize = 1_000_000;
 const DAY: u64 = 86_400_000;
+/// Message ids kept per channel and channels kept, to find runs of deleted
+/// messages.
+const ORDER_LIMIT: usize = 2048;
+const ORDER_CHANNELS: usize = 32;
 
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct AttachmentData {
@@ -257,6 +271,7 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static COLLAPSE: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static PARENTS: RefCell<HashMap<u64, Parent>> = RefCell::new(HashMap::new());
 }
@@ -278,6 +293,9 @@ struct State {
    /// Deleted messages whose highlight was toggled off, until restart as in
    /// Vencord.
    plain:   HashSet<u64>,
+   /// Every message id seen per channel, logged or not, so a run of deleted
+   /// messages ends at the first one still there.
+   order:   HashMap<u64, BTreeSet<u64>>,
 }
 
 impl State {
@@ -304,8 +322,76 @@ impl State {
          account: None,
          skipped: HashSet::new(),
          plain:   HashSet::new(),
+         order:   HashMap::new(),
       }
    }
+
+   fn note(&mut self, channel: u64, id: u64) {
+      if !self.order.contains_key(&channel)
+         && self.order.len() >= ORDER_CHANNELS
+         && let Some(stale) = self
+            .order
+            .iter()
+            .min_by_key(|(_, ids)| ids.last().copied())
+            .map(|(channel, _)| *channel)
+      {
+         self.order.remove(&stale);
+      }
+      let ids = self.order.entry(channel).or_default();
+      ids.insert(id);
+      while ids.len() > ORDER_LIMIT {
+         ids.pop_first();
+      }
+   }
+
+   fn is_deleted(&self, id: u64) -> bool {
+      self
+         .seen
+         .get(&id)
+         .is_some_and(|entry| entry.deleted_at.is_some())
+   }
+
+   /// The run of deleted messages `id` is in: its first message and length.
+   fn run(&self, id: u64) -> Option<(u64, usize)> {
+      let channel = self.seen.get(&id)?.channel?;
+      run_in(self.order.get(&channel)?, id, |id| self.is_deleted(id))
+   }
+}
+
+/// The run of consecutive `deleted` ids in `ids` holding `id`, as its first id
+/// and length.
+fn run_in(ids: &BTreeSet<u64>, id: u64, deleted: impl Fn(u64) -> bool) -> Option<(u64, usize)> {
+   if !ids.contains(&id) || !deleted(id) {
+      return None;
+   }
+   let first = ids
+      .range(..id)
+      .rev()
+      .take_while(|&&id| deleted(id))
+      .last()
+      .copied()
+      .unwrap_or(id);
+   let count = ids.range(first..).take_while(|&&id| deleted(id)).count();
+   Some((first, count))
+}
+
+/// Asks again where every message's run starts, since a delete or a page of
+/// history can join or split runs.
+fn refold() {
+   COLLAPSE.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
+         decorator.invalidate(None);
+      }
+   });
+}
+
+/// Folds runs of deleted messages while `on`. Hosts without the decoration
+/// leave them as they are.
+fn set_collapse(on: bool) {
+   let decorator = on
+      .then(|| decorate(Hook::Collapse.into(), Decoration::CollapseMessages.name(), 0).ok())
+      .flatten();
+   COLLAPSE.set(decorator);
 }
 
 fn is_desktop() -> bool {
@@ -769,6 +855,7 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       return false;
    };
    if changed {
+      refold();
       DELETED.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(id));
@@ -825,6 +912,7 @@ fn clear_saved() {
       }
       ids
    });
+   refold();
    for id in &ids {
       HISTORY.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
@@ -978,6 +1066,7 @@ fn clear_history(id: u64, message: &Message) {
    invalidate(id);
    save();
    if entry.deleted_at.is_some() {
+      refold();
       let Some(channel) = entry.channel.or_else(|| message.channel()) else {
          return;
       };
@@ -1062,6 +1151,7 @@ impl Plugin for MessageLogger {
       let deleted = decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?;
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
+      set_collapse(options.collapse_deleted);
       let action = |tag: Hook, label: &str, icon: &str, danger: bool| {
          add_message_action(tag.into(), &MessageAction {
             row:         Choice {
@@ -1110,6 +1200,9 @@ impl Plugin for MessageLogger {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
+            if let (Some(id), Some(channel)) = (message.id(), message.channel()) {
+               STATE.with_borrow_mut(|state| state.note(channel, id));
+            }
             if message.id().is_some() && message.content().is_some() && logged(&message) {
                remember(&message);
             }
@@ -1333,6 +1426,32 @@ impl Plugin for MessageLogger {
                tint:   None,
             })
          },
+         Hook::Collapse => {
+            let (first, count) = STATE.with_borrow(|state| state.run(id))?;
+            let mut pieces = vec![first.to_string()];
+            if first == id {
+               let label = if count == 1 {
+                  "1 deleted message".to_owned()
+               } else {
+                  format!("{count} deleted messages")
+               };
+               pieces.push(format!("{label} · Show"));
+               pieces.push(format!("{label} · Hide"));
+            }
+            Some(Rendered {
+               pieces: pieces
+                  .into_iter()
+                  .map(|text| {
+                     Piece {
+                        text,
+                        color: None,
+                        icons: Vec::new(),
+                     }
+                  })
+                  .collect(),
+               tint:   None,
+            })
+         },
          Hook::Deleted => {
             let at = entry.deleted_at?;
             if STATE.with_borrow(|state| state.plain.contains(&id)) {
@@ -1402,6 +1521,14 @@ impl Plugin for MessageLogger {
                   .and_then(|text| text.parse::<u64>().ok())
             })?;
             let kept = deleted_in(channel_id, &page, &query_pairs(&request));
+            STATE.with_borrow_mut(|state| {
+               for item in page.iter().chain(&kept) {
+                  if let Some(id) = item.get("id").and_then(|id| id.unsigned()) {
+                     state.note(channel_id, id);
+                  }
+               }
+            });
+            refold();
             if kept.is_empty() {
                return None;
             }
@@ -1505,6 +1632,7 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
+         OptionsKey::CollapseDeleted => set_collapse(Options::load().collapse_deleted),
          _ => {},
       }
    }
@@ -1526,6 +1654,19 @@ fn define_settings() {
          description: Some("Keep deleted messages, in red".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "collapseDeleted".to_owned(),
+         title:       "Collapse deleted messages".to_owned(),
+         description: Some(
+            "Fold runs of deleted messages into one row that opens on click, like blocked \
+             messages. Desktop only"
+               .to_owned(),
+         ),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
             holds:   None,
          }),
       },
@@ -1623,3 +1764,4 @@ fn define_settings() {
       },
    ]);
 }
+
