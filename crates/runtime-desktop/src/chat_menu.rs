@@ -1,9 +1,9 @@
 //! Plugin rows in the menus of server channels, threads, DMs, group DMs and
 //! users (`ui.add-chat-action`).
 //!
-//! Each of those menus builds a `Vec<MenuItem>` and hands it to one tidy-up
+//! Each of those menus builds a `Vec<MenuItem>` and hands it to a tidy-up
 //! ([`menu::chat_menus`]). The builders' entries note which chat the menu is
-//! for, and the tidy-up's entry adds the rows before it runs, so it drops the
+//! for, and each tidy-up's entry adds the rows before it runs, so it drops the
 //! separator ours would leave doubled or at an end. Rows are built with the
 //! message menu's item code ([`context_menu::append_chat_rows`]). x86-64 only.
 
@@ -86,7 +86,9 @@ static MENUS: OnceLock<ChatMenus> = OnceLock::new();
 static CHANNEL: OnceLock<BuildFn> = OnceLock::new();
 static GROUP_DM: OnceLock<BuildFn> = OnceLock::new();
 static USER: OnceLock<BuildFn> = OnceLock::new();
-static TIDY: OnceLock<TidyFn> = OnceLock::new();
+/// Each distinct tidy-up's trampoline, in the order [`tidies`] lists them.
+static TIDY: [OnceLock<TidyFn>; 3] = [const { OnceLock::new() }; 3];
+const TIDY_DETOURS: [TidyFn; 3] = [tidy_detour::<0>, tidy_detour::<1>, tidy_detour::<2>];
 static ROWS: RwLock<Vec<Row>> = RwLock::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -130,26 +132,38 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          let _ = orig.set(hooked);
       }
    }
-   // SAFETY: as above; the tidy-up takes 2 registers.
-   if let Some(hooked) = unsafe {
-      crate::hook::<TidyFn>(
-         image,
-         menus.tidy,
-         tidy_detour as *const () as usize,
-         "chat menus: hook failed",
-      )
-   } {
-      let _ = TIDY.set(hooked);
+   for (slot, tidy) in tidies(&menus).into_iter().enumerate() {
+      // SAFETY: as above; a tidy-up takes 2 registers.
+      if let Some(hooked) = unsafe {
+         crate::hook::<TidyFn>(
+            image,
+            tidy,
+            TIDY_DETOURS[slot] as *const () as usize,
+            "chat menus: hook failed",
+         )
+      } {
+         let _ = TIDY[slot].set(hooked);
+      }
    }
    log::info!("chat menus: {menus:x?}, hooked: {}", hooked());
 }
 
-/// Whether every builder and the tidy-up are hooked.
+/// The builders' tidy-ups, each once (2383 has two copies).
+fn tidies(menus: &ChatMenus) -> Vec<usize> {
+   let mut tidies = vec![menus.channel.tidy, menus.group_dm.tidy, menus.user.tidy];
+   tidies.sort_unstable();
+   tidies.dedup();
+   tidies
+}
+
+/// Whether every builder and tidy-up is hooked.
 fn hooked() -> bool {
    CHANNEL.get().is_some()
       && GROUP_DM.get().is_some()
       && USER.get().is_some()
-      && TIDY.get().is_some()
+      && MENUS
+         .get()
+         .is_some_and(|menus| (0..tidies(menus).len()).all(|slot| TIDY[slot].get().is_some()))
 }
 
 /// Adds `action`'s row, refused when this build's menus weren't hooked.
@@ -281,13 +295,13 @@ unsafe extern "C" fn user_detour(
    )
 }
 
-unsafe extern "C" fn tidy_detour(
+unsafe extern "C" fn tidy_detour<const SLOT: usize>(
    out: *mut c_void,
    items: *mut RawMenuVec,
    a2: usize,
    a3: usize,
 ) -> *mut c_void {
-   let Some(orig) = TIDY.get() else {
+   let Some(orig) = TIDY[SLOT].get() else {
       return out;
    };
    if let Some(opened) = OPENED.take()
