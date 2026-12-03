@@ -205,6 +205,16 @@ unsafe extern "system" {
    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
    fn PostQuitMessage(code: i32);
    fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+   fn GetClassNameW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
+   fn SetWinEventHook(
+      event_min: u32,
+      event_max: u32,
+      module: *mut c_void,
+      callback: WinEventProc,
+      process: u32,
+      thread: u32,
+      flags: u32,
+   ) -> *mut c_void;
 }
 
 #[link(name = "gdi32")]
@@ -255,6 +265,11 @@ unsafe extern "system" {
       show_cmd: i32,
    ) -> isize;
    fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
+   fn SHGetPropertyStoreForWindow(
+      hwnd: *mut c_void,
+      interface: *const Guid,
+      out: *mut *mut c_void,
+   ) -> i32;
 }
 
 #[link(name = "ole32")]
@@ -325,6 +340,159 @@ fn fill_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
 fn os_err(context: &str) -> Error {
    Error::Platform {
       message: format!("{context}: {}", std::io::Error::last_os_error()),
+   }
+}
+
+/// Sunbird's `AppUserModelID`, which `sunbird.exe` also gives its shortcuts, so
+/// a pinned Sunbird and Discord's window share one taskbar button. Only the
+/// windows take it: Discord's process keeps its own, which its toasts are
+/// registered under.
+const APP_ID: &str = "tools.sunbird.Sunbird";
+
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const WINEVENT_OUTOFCONTEXT: u32 = 0;
+const OBJID_WINDOW: i32 = 0;
+const CHILDID_SELF: i32 = 0;
+const VT_LPWSTR: u16 = 31;
+
+type WinEventProc = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, i32, i32, u32, u32);
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+#[repr(C)]
+struct PropertyKey {
+   fmtid: Guid,
+   pid:   u32,
+}
+
+/// A `PROPVARIANT` holding a `VT_LPWSTR`.
+#[repr(C)]
+struct PropVariant {
+   vt:        u16,
+   _reserved: [u16; 3],
+   text:      *const u16,
+   _rest:     usize,
+}
+
+/// `IPropertyStore`'s vtable, with the slots it does not call left as
+/// padding.
+#[repr(C)]
+struct PropertyStore {
+   _query_interface: usize,
+   _add_ref:         usize,
+   release:          unsafe extern "system" fn(*mut c_void) -> u32,
+   _get:             [usize; 3],
+   set_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32,
+   commit:           unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+const IPROPERTY_STORE: Guid = Guid(0x886D_8EEB, 0x8CF2, 0x4446, [
+   0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99,
+]);
+const APP_USER_MODEL_ID: PropertyKey = PropertyKey {
+   fmtid: Guid(0x9F4C_2855, 0x9F79, 0x4B39, [
+      0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3,
+   ]),
+   pid:   5,
+};
+
+/// Gives `hwnd` [`APP_ID`]. Runs on the watcher thread, never Discord's UI
+/// thread.
+pub fn set_app_id(hwnd: *mut c_void) {
+   let mut store = ptr::null_mut::<c_void>();
+   // SAFETY: `hwnd` is a window handle, and a stale one only fails the call.
+   let result = unsafe { SHGetPropertyStoreForWindow(hwnd, &IPROPERTY_STORE, &raw mut store) };
+   if result < 0 || store.is_null() {
+      log::debug!("taskbar: no property store for a window ({result:#x})");
+      return;
+   }
+   let id = wide(APP_ID);
+   let value = PropVariant {
+      vt:        VT_LPWSTR,
+      _reserved: [0; 3],
+      text:      id.as_ptr(),
+      _rest:     0,
+   };
+   // SAFETY: `store` is the live `IPropertyStore` just returned, released
+   // once here, and `SetValue` copies `value`'s NUL-terminated string.
+   unsafe {
+      let vtable = &**store.cast::<*const PropertyStore>();
+      let result = (vtable.set_value)(store, &APP_USER_MODEL_ID, &raw const value);
+      if result >= 0 {
+         (vtable.commit)(store);
+      } else {
+         log::debug!("taskbar: could not set a window's AppUserModelID ({result:#x})");
+      }
+      (vtable.release)(store);
+   }
+}
+
+/// A window this process shows. GPUI's `Zed::Window`s are Discord's main
+/// window and any it opens later, or opens again after closing to the tray.
+unsafe extern "system" fn window_shown(
+   _hook: *mut c_void,
+   _event: u32,
+   hwnd: *mut c_void,
+   object: i32,
+   child: i32,
+   _thread: u32,
+   _time: u32,
+) {
+   if object != OBJID_WINDOW || child != CHILDID_SELF {
+      return;
+   }
+   let mut class = [0u16; 32];
+   // SAFETY: `class` holds 32 units, the count passed.
+   let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), 32) };
+   if usize::try_from(len)
+      .ok()
+      .and_then(|len| class.get(..len))
+      .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+   {
+      set_app_id(hwnd);
+   }
+}
+
+/// Sets COM up on the calling thread and gives every window this process
+/// shows from now on [`APP_ID`], as the thread pumps messages ([`pump`]).
+pub fn watch_shown_windows() {
+   /// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`.
+   const COINIT: u32 = 0x2 | 0x4;
+   // SAFETY: initializes COM for this thread, which lives until Discord
+   // exits, and an out-of-context hook on this process's own windows only.
+   unsafe {
+      CoInitializeEx(ptr::null_mut(), COINIT);
+      let hook = SetWinEventHook(
+         EVENT_OBJECT_SHOW,
+         EVENT_OBJECT_SHOW,
+         ptr::null_mut(),
+         window_shown,
+         GetCurrentProcessId(),
+         0,
+         WINEVENT_OUTOFCONTEXT,
+      );
+      if hook.is_null() {
+         log::warn!("taskbar: windows Discord opens later keep their own taskbar button");
+      }
+   }
+}
+
+/// Pumps the calling thread's messages, and with them its window events,
+/// until Discord exits.
+pub fn pump() {
+   let mut msg = Msg {
+      hwnd:    ptr::null_mut(),
+      message: 0,
+      wparam:  0,
+      lparam:  0,
+      time:    0,
+      pt:      Point { x: 0, y: 0 },
+   };
+   // SAFETY: `msg` is a full `MSG` this thread owns.
+   while unsafe { GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) } > 0 {
+      // SAFETY: a message `GetMessageW` just filled in.
+      unsafe { DispatchMessageW(&raw const msg) };
    }
 }
 

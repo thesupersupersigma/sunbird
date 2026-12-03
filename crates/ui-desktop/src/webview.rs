@@ -176,6 +176,8 @@ fn hook_window_thread() -> bool {
    if found.is_null() {
       return false;
    }
+   // The window may have shown before the watcher's event hook was set.
+   crate::windows::set_app_id(found);
    // SAFETY: `found` is a live window of this process, and a null module is
    // what a thread hook in this process's own code takes.
    let hooked = unsafe {
@@ -189,7 +191,8 @@ fn hook_window_thread() -> bool {
 }
 
 /// Starts a background watcher that hooks Discord's main window thread as
-/// soon as GPUI opens the window, so `Ctrl+Shift+C` works right away.
+/// soon as GPUI opens the window, so `Ctrl+Shift+C` works right away, and
+/// gives Discord's windows Sunbird's taskbar id.
 pub fn start_window_hook() {
    if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
       return;
@@ -197,16 +200,21 @@ pub fn start_window_hook() {
    let _ = thread::Builder::new()
       .name("sunbird-hwnd".to_owned())
       .spawn(|| {
+         crate::windows::watch_shown_windows();
+         let mut hooked = false;
          for _ in 0..240 {
-            if hook_window_thread() {
-               // Windows drops a hook when the thread that set it exits, so
-               // this one stays, asleep, for as long as Discord runs.
-               loop {
-                  thread::park();
-               }
+            hooked = hook_window_thread();
+            if hooked {
+               break;
             }
             thread::sleep(Duration::from_millis(250));
          }
-         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+C stays off");
+         if !hooked {
+            log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+C stays off");
+         }
+         // Windows drops a hook when the thread that set it exits, and runs
+         // the window event hook only while it pumps, so this one stays for
+         // as long as Discord runs.
+         crate::windows::pump();
       });
 }
