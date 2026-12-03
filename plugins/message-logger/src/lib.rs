@@ -62,12 +62,15 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
+      Chat,
+      ChatKind,
       Choice,
       Decorator,
       MessageAction,
       Mounted,
       Piece,
       Rendered,
+      add_chat_action,
       add_message_action,
       decorate,
       hide_message_items,
@@ -180,6 +183,8 @@ enum Hook {
    Highlight,
    Parent,
    Items,
+   ClearChat,
+   Dm,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -264,6 +269,15 @@ thread_local! {
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static HIDING: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static PARENTS: RefCell<HashMap<u64, Parent>> = RefCell::new(HashMap::new());
+   static CHAT_ACTION: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   /// Each user's DM channel as Phoenix's cache has it, for their menu.
+   static DMS: RefCell<HashMap<u64, Dm>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Clone, Copy)]
+enum Dm {
+   Looking,
+   Channel(u64),
 }
 
 /// A channel's parent as Phoenix's cache has it, for ignoring a category's
@@ -383,6 +397,55 @@ async fn look_up_parent(channel: u64) {
          // Not cached yet, so a later message asks again.
          None => {
             parents.remove(&channel);
+         },
+      }
+   });
+}
+
+/// The channel whose log a chat menu clears: a user's is your DM with them,
+/// looked up once the current call returns when not known yet.
+fn chat_channel(chat: Chat) -> Option<u64> {
+   if chat.kind != ChatKind::User {
+      return chat.channel;
+   }
+   let user = chat.user?;
+   DMS.with_borrow_mut(|dms| {
+      match dms.get(&user) {
+         Some(Dm::Channel(channel)) => Some(*channel),
+         Some(Dm::Looking) => None,
+         None => {
+            dms.insert(user, Dm::Looking);
+            defer(Hook::Dm.into(), user);
+            None
+         },
+      }
+   })
+}
+
+async fn look_up_dm(user: u64) {
+   // DMs sit under the empty guild, `type` 1 with their one recipient.
+   let rows = sql(
+      "SELECT k FROM channels WHERE k LIKE '00000000000000000000:%' \
+       AND json_extract(CAST(v AS TEXT), '$.type') = 1 \
+       AND CAST(json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') AS TEXT) = ? LIMIT 1"
+         .to_owned(),
+      vec![user.to_string()],
+   )
+   .await;
+   let channel = rows.ok().and_then(|rows| {
+      match rows.rows.into_iter().next()?.into_iter().next()? {
+         Cell::Text(key) => key.rsplit(':').next()?.parse::<u64>().ok(),
+         _ => None,
+      }
+   });
+   DMS.with_borrow_mut(|dms| {
+      match channel {
+         Some(channel) => {
+            dms.insert(user, Dm::Channel(channel));
+         },
+         // No DM yet, or the query failed, so a later menu asks again.
+         None => {
+            dms.remove(&user);
          },
       }
    });
@@ -959,6 +1022,43 @@ fn invalidate(id: u64) {
 /// good, and an edited one loses its earlier versions and the attachments put
 /// back after an edit removed them.
 fn clear_history(id: u64, message: &Message) {
+   if clear_entry(id, Some(message)) {
+      save();
+   }
+}
+
+/// Vencord's "Clear Message Log": [`clear_history`] on every message logged in
+/// `channel`.
+fn clear_chat(channel: u64) {
+   let ids = STATE.with_borrow(|state| {
+      state
+         .seen
+         .iter()
+         .filter(|(_, entry)| entry.channel == Some(channel) && has_history(entry))
+         .map(|(id, _)| *id)
+         .collect::<Vec<_>>()
+   });
+   for &id in &ids {
+      clear_entry(id, None);
+   }
+   if !ids.is_empty() {
+      save();
+   }
+}
+
+/// Whether any message logged in `channel` has history to clear.
+fn chat_has_history(channel: u64) -> bool {
+   STATE.with_borrow(|state| {
+      state
+         .seen
+         .values()
+         .any(|entry| entry.channel == Some(channel) && has_history(entry))
+   })
+}
+
+/// [`clear_history`] but for saving, `message` being Phoenix's copy when a
+/// menu on it asked. Whether `id` was logged.
+fn clear_entry(id: u64, message: Option<&Message>) -> bool {
    let Some(entry) = STATE.with_borrow_mut(|state| {
       state.plain.remove(&id);
       let entry = state.seen.get(&id)?.clone();
@@ -978,35 +1078,35 @@ fn clear_history(id: u64, message: &Message) {
       }
       Some(entry)
    }) else {
-      return;
+      return false;
    };
    invalidate(id);
-   save();
    if entry.deleted_at.is_some() {
-      let Some(channel) = entry.channel.or_else(|| message.channel()) else {
-         return;
+      let Some(channel) = entry.channel.or_else(|| message?.channel()) else {
+         return true;
       };
       let deleted = DeleteEvent {
          id:         id.to_string(),
          channel_id: channel.to_string(),
          guild_id:   entry
             .guild
-            .or_else(|| message.guild())
+            .or_else(|| message?.guild())
             .map(|id| id.to_string()),
       };
       let _ = enqueue(Event::MessageDelete.name(), &deleted.to_json());
-      return;
+      return true;
    }
    if entry.readded.is_empty() {
-      return;
+      return true;
    }
    // The menu's copy is Phoenix's full message, else the logged one, which
    // already holds what was put back.
-   let Some(full) = Value::parse(&message.json().to_text())
+   let Some(full) = message
+      .and_then(|message| Value::parse(&message.json().to_text()))
       .filter(|value| value.get("attachments").is_some() && value.get("channel_id").is_some())
       .or_else(|| entry.message.as_deref().and_then(Value::parse))
    else {
-      return;
+      return true;
    };
    strip_attachments(&full, &entry.readded);
    if full.get("guild_id").is_none()
@@ -1015,6 +1115,7 @@ fn clear_history(id: u64, message: &Message) {
       full.set("guild_id", &guild.to_string().to_json());
    }
    let _ = enqueue(Event::MessageUpdate.name(), &full.to_text());
+   true
 }
 
 /// Takes the attachments in `ids` off `message`.
@@ -1091,6 +1192,19 @@ impl Plugin for MessageLogger {
       // Phones and Desktop builds whose menu items aren't found refuse it, and
       // the rows only stay there.
       HIDING.set(hide_message_items(Hook::Items.into()).ok());
+      // Phones and Desktop builds whose chat menus aren't found refuse it.
+      CHAT_ACTION.set(
+         add_chat_action(
+            Hook::ClearChat.into(),
+            &Choice {
+               label:  "Clear Message Log".to_owned(),
+               icon:   None,
+               danger: true,
+            },
+            true,
+         )
+         .ok(),
+      );
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
          method:   Some(Method::Get),
@@ -1512,10 +1626,29 @@ impl Plugin for MessageLogger {
       }
    }
 
+   fn chat_action_visible(tag: Hook, chat: Chat) -> bool {
+      tag == Hook::ClearChat && chat_channel(chat).is_some_and(chat_has_history)
+   }
+
+   async fn chat_action(tag: Hook, chat: Chat) {
+      if tag == Hook::ClearChat
+         && let Some(channel) = chat_channel(chat)
+      {
+         clear_chat(channel);
+      }
+   }
+
    async fn deferred(tag: Hook, id: u64) {
-      if tag == Hook::Parent {
-         look_up_parent(id).await;
-         return;
+      match tag {
+         Hook::Parent => {
+            look_up_parent(id).await;
+            return;
+         },
+         Hook::Dm => {
+            look_up_dm(id).await;
+            return;
+         },
+         _ => {},
       }
       if !matches!(tag, Hook::Restore) {
          return;
