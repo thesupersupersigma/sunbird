@@ -364,6 +364,7 @@ mod windows {
    const SELF_UPDATED: &str = "SUNBIRD_SELF_UPDATED";
 
    pub fn run() -> misstep::Result<()> {
+      crate::shortcuts::set_process_app_id();
       let local = env::var_os("LOCALAPPDATA")
          .filter(|dir| !dir.is_empty())
          .map(PathBuf::from)
@@ -612,6 +613,7 @@ mod windows {
          // the user deleted stays deleted until they run the installer again.
          let _ = crate::shortcuts::sync(local, &launcher, false);
       }
+      let _ = crate::shortcuts::stamp_all();
       let dll = home.join("phoenix.dll");
       let auto = auto_update(local);
       // A missing DLL is always downloaded, whatever the setting says.
