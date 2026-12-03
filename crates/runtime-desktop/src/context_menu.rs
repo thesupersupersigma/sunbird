@@ -33,6 +33,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   ChatTarget,
    ChoiceSpec,
    IconSpec,
    UiRefusal,
@@ -148,13 +149,20 @@ static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new
 static JS_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 
-/// Maps an opaque click token stored inside `RcInner::action_id` to the
-/// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
+/// What an opaque click token stored inside `RcInner::action_id` runs when
+/// the user clicks it: a message action on its message, or a chat action
+/// ([`crate::chat_menu`]) on its chat.
 #[derive(Clone, Copy)]
-struct PendingClick {
-   action:  u64,
-   message: u64,
-   channel: u64,
+enum PendingClick {
+   Message {
+      action:  u64,
+      message: u64,
+      channel: u64,
+   },
+   Chat {
+      action: u64,
+      chat:   ChatTarget,
+   },
 }
 
 const MAX_PENDING_CLICKS: usize = 512;
@@ -336,31 +344,38 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
          .name("sunbird-msg-act".to_owned())
          .spawn(move || {
             while let Ok(click) = rx.recv() {
-               let owner = ACTIONS.read().ok().and_then(|actions| {
-                  Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
-               });
+               let (id, message, channel) = match click {
+                  PendingClick::Chat { action, chat } => {
+                     phoenix_runtime::wasm_chat_action_press(action, chat);
+                     continue;
+                  },
+                  PendingClick::Message {
+                     action,
+                     message,
+                     channel,
+                  } => (action, message, channel),
+               };
+               let owner = ACTIONS
+                  .read()
+                  .ok()
+                  .and_then(|actions| Some(actions.iter().find(|meta| meta.id == id)?.owner));
                match owner {
                   Some(Owner::Wasm { action, child }) => {
                      phoenix_runtime::wasm_action_press(
                         action,
                         child,
-                        &message_json(click.message, click.channel),
+                        &message_json(message, channel),
                      );
                   },
                   Some(Owner::Tab(tab)) => {
-                     match author_of(&message_json(click.message, click.channel)) {
+                     match author_of(&message_json(message, channel)) {
                         Some(user) => phoenix_runtime::wasm_tab_opened(tab, user),
                         None => phoenix_ui_desktop::toast("This message has no author to show"),
                      }
                   },
                   Some(Owner::Js) => {
                      if let Some(engine) = phoenix_runtime::engine() {
-                        crate::js::ui::invoke_message_action(
-                           &engine,
-                           click.action,
-                           click.message,
-                           click.channel,
-                        );
+                        crate::js::ui::invoke_message_action(&engine, id, message, channel);
                      }
                   },
                   None => {},
@@ -903,12 +918,32 @@ fn append_plugin_actions(
 /// fields are set.
 fn finish_item(
    syms: &MenuSymbols,
-   mut item: RawMenuItem,
+   item: RawMenuItem,
    props: usize,
    action: &ActionMeta,
 ) -> RawMenuItem {
-   let label_ss = SharedString::from_str(&action.label);
-   let id_str = gpui::intern_str(&format!("sunbird-msg-action-{}", action.id));
+   // Discord's own submenu rows carry no icon, so a child without one gets
+   // none rather than the puzzle piece top-level rows fall back to.
+   let icon = match (&action.icon, action.parent) {
+      (None, Some(_)) => None,
+      (icon, _) => map_icon(icon.as_deref()),
+   };
+   let id = format!("sunbird-msg-action-{}", action.id);
+   dress_item(syms, item, props, &action.label, &id, icon, action.danger)
+}
+
+/// Gives `item` its props, `id`, `icon` and danger color.
+fn dress_item(
+   syms: &MenuSymbols,
+   mut item: RawMenuItem,
+   props: usize,
+   label: &str,
+   id: &str,
+   icon: Option<u16>,
+   danger: bool,
+) -> RawMenuItem {
+   let label_ss = SharedString::from_str(label);
+   let id_str = gpui::intern_str(id);
    // SAFETY: `props_new` fills `props_size` bytes at `props`, inside the item;
    // the builders take the item by value and return it through buffers that
    // fit it.
@@ -919,19 +954,13 @@ fn finish_item(
       (syms.with_id)(&raw mut next, &raw mut item, id_str.as_ptr(), id_str.len());
       let mut item = next;
 
-      // Discord's own submenu rows carry no icon, so a child without one gets
-      // none rather than the puzzle piece top-level rows fall back to.
-      let icon = match (&action.icon, action.parent) {
-         (None, Some(_)) => None,
-         (icon, _) => map_icon(icon.as_deref()),
-      };
       if let Some(icon_id) = icon {
          let mut next = RawMenuItem::zeroed();
          (syms.with_icon)(&raw mut next, &raw mut item, icon_id);
          item = next;
       }
 
-      if action.danger
+      if danger
          && let Some(with_color) = syms.with_color
       {
          let mut next = RawMenuItem::zeroed();
@@ -950,11 +979,17 @@ fn action_item(
    message: u64,
    channel: u64,
 ) -> Option<RawMenuItem> {
-   let token = register_click(PendingClick {
+   let item = clickable_item(syms, PendingClick::Message {
       action: action.id,
       message,
       channel,
-   });
+   })?;
+   Some(finish_item(syms, item, syms.layout.props, action))
+}
+
+/// A bare `MenuItem::Action` whose click runs `click`.
+fn clickable_item(syms: &MenuSymbols, click: PendingClick) -> Option<RawMenuItem> {
+   let token = register_click(click);
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
    let at = &syms.layout;
@@ -963,7 +998,53 @@ fn action_item(
    item.put(at.on_click_tag, 0u64);
    item.put(at.on_click, rc_ptr);
    item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
-   Some(finish_item(syms, item, at.props, action))
+   Some(item)
+}
+
+/// Appends a separator and a row per chat action in `rows` to the chat menu
+/// `vec`, each pressed on `chat`.
+pub fn append_chat_rows(vec: *mut RawMenuVec, rows: &[crate::chat_menu::Row], chat: ChatTarget) {
+   let Some(syms) = MENU_SYMS.get() else {
+      return;
+   };
+   if rows.is_empty() || vec.is_null() {
+      return;
+   }
+   if let Some(tag) = syms.separator_tag {
+      let mut sep = RawMenuItem::zeroed();
+      sep.put(0, tag);
+      // SAFETY: `vec` is the menu's live `Vec<MenuItem>`, and `vec_push`
+      // copies one `MenuItem`, which fits `sep`.
+      unsafe { (syms.vec_push)(vec, &raw mut sep) };
+   }
+   for row in rows {
+      let Some(item) = clickable_item(syms, PendingClick::Chat {
+         action: row.id,
+         chat,
+      }) else {
+         continue;
+      };
+      let id = format!("sunbird-chat-action-{}", row.id);
+      // A row without an icon stays bare rather than taking the puzzle piece.
+      let icon = row.icon.as_deref().and_then(|icon| map_icon(Some(icon)));
+      let mut item = dress_item(
+         syms,
+         item,
+         syms.layout.props,
+         &row.label,
+         &id,
+         icon,
+         row.danger,
+      );
+      // SAFETY: as above, for `item`.
+      unsafe { (syms.vec_push)(vec, &raw mut item) };
+   }
+}
+
+/// Whether the message menu's item code, which chat menus build their rows
+/// with, was found.
+pub fn builds_items() -> bool {
+   MENU_SYMS.get().is_some()
 }
 
 /// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.

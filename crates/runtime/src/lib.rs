@@ -60,6 +60,8 @@ pub mod wasm;
 pub use platform::{
    BannerPicture,
    ButtonSpec,
+   ChatKind,
+   ChatTarget,
    ChoiceSpec,
    Decoration,
    Face,
@@ -93,6 +95,7 @@ pub use platform::{
    Tweak,
    UiRefusal,
    WasmAction,
+   WasmChatAction,
    WasmDecorator,
    WasmTab,
 };
@@ -559,6 +562,17 @@ pub fn wasm_action_visible(action: u64, message: &str) -> bool {
 #[must_use]
 pub fn wasm_hidden_message_items(message: &str) -> Vec<String> {
    wasm::actions::hidden_items(message)
+}
+
+/// Whether wasm chat action `action` shows on `chat`. Blocks on its plugin.
+#[must_use]
+pub fn wasm_chat_action_visible(action: u64, chat: ChatTarget) -> bool {
+   wasm::chats::visible(action, chat)
+}
+
+/// Runs wasm chat action `action` on `chat`.
+pub fn wasm_chat_action_press(action: u64, chat: ChatTarget) {
+   wasm::chats::press(action, chat);
 }
 
 /// What a wasm plugin puts in the message box for a press on custom emoji

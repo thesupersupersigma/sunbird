@@ -11,6 +11,7 @@ mod cache;
 mod call_buttons;
 mod call_idle;
 mod channels;
+mod chat_menu;
 mod client_commands;
 mod commands;
 mod composer;
@@ -107,6 +108,7 @@ use phoenix_runtime::{
    Tweak,
    UiRefusal,
    WasmAction,
+   WasmChatAction,
    WasmDecorator,
    WasmTab,
    discord::{
@@ -358,6 +360,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
    feature("context_menu", || context_menu::install(&image, &ix));
+   feature("chat_menu", || chat_menu::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
@@ -960,6 +963,14 @@ impl Platform for Desktop {
 
    fn hide_message_items(&self, on: bool) -> Result<(), UiRefusal> {
       context_menu::hide_items_on(on)
+   }
+
+   fn chat_action_added(&self, action: &WasmChatAction) -> Result<(), UiRefusal> {
+      chat_menu::added(action)
+   }
+
+   fn chat_action_removed(&self, action: u64) {
+      chat_menu::removed(action);
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
