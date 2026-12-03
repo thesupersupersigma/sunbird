@@ -914,13 +914,14 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          mana_theme::scene_draw(ix).and_then(|found| {
+            let at =
+               |at: Option<usize>| at.map_or_else(|| "off".to_owned(), |at| format!("+{at:#x}"));
             Ok(format!(
-               "draw {}, quads +{:#x}, shadows {}",
+               "draw {}, quads +{:#x}, shadows {}, poly {}",
                hookable(ix, found.draw)?,
                found.quads,
-               found
-                  .shadows
-                  .map_or_else(|| "off".to_owned(), |at| format!("+{at:#x}"))
+               at(found.shadows),
+               at(found.polychrome)
             ))
          })
       },
