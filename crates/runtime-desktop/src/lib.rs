@@ -40,6 +40,8 @@ mod located;
 mod looks;
 pub mod mana_theme;
 mod members;
+#[cfg(windows)]
+mod message_edit;
 mod message;
 mod modal;
 mod notices;
@@ -93,6 +95,7 @@ use phoenix_runtime::{
    IconSpec,
    Look,
    LookError,
+   MessageGate,
    MountSlot,
    Notice,
    PageEvent,
@@ -382,6 +385,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   #[cfg(windows)]
+   feature("message_edit", || message_edit::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
       views::install(&ix);
@@ -956,6 +961,16 @@ impl Platform for Desktop {
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       double_click::set_wasm_active(on);
       Ok(())
+   }
+
+   fn message_gate(&self, gate: MessageGate, on: bool) -> Result<(), UiRefusal> {
+      #[cfg(windows)]
+      return message_edit::enable(gate, on);
+      #[cfg(not(windows))]
+      {
+         let _ = (gate, on);
+         Err(UiRefusal::NotOnThisPlatform)
+      }
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {

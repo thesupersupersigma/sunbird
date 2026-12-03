@@ -269,6 +269,14 @@ interface ui {
    notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
    copy: func(text: string);
    open-url: func(url: string) -> result<_, ui-error>;
+
+   /// Makes Discord's "(edited)" marker pressable on each message `ui-handler.action-visible`
+   /// answers true for with `tag`, until dropped. A press calls `ui-handler.on-message-action`
+   /// with `tag`. Windows Desktop only.
+   add-edited-click: func(tag: u32) -> result<mounted, ui-error>;
+   /// Passes over each message `ui-handler.action-visible` answers true for with `tag` when the
+   /// up arrow picks the last message to edit, until dropped. Windows Desktop only.
+   skip-edit-last: func(tag: u32) -> result<mounted, ui-error>;
 }
 
 interface ui-handler {
@@ -290,7 +298,8 @@ interface ui-handler {
    /// Runs off Discord's UI threads but blocks a drawing worker, so it answers from what the plugin
    /// already knows and calls `decorator.invalidate` once it learns more.
    render: func(tag: u32, id: snowflake) -> option<rendered>;
-   /// Whether `conditional` action `tag` shows for `message`, asked as its menu opens.
+   /// Whether `conditional` action `tag` shows for `message`, asked as its menu opens, or whether
+   /// `add-edited-click` or `skip-edit-last` `tag` applies to it.
    action-visible: func(tag: u32, message: borrow<message>) -> bool;
    /// `child` is the index of the submenu row pressed, if one was.
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);

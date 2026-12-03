@@ -394,6 +394,17 @@ pub struct WasmAction {
    pub children:    Vec<ChoiceSpec>,
 }
 
+/// A question about one message that wasm plugins answer through
+/// `action-visible`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageGate {
+   /// `ui.skip-edit-last`: the up arrow passes over the message when it picks
+   /// one to edit.
+   SkipEditLast,
+   /// `ui.add-edited-click`: the message's "(edited)" marker takes presses.
+   EditedClick,
+}
+
 /// Why a theme or font change did not happen.
 #[derive(Clone, Debug)]
 pub enum LookError {
@@ -681,6 +692,12 @@ pub trait Platform: Sync {
 
    /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Turns `gate` on or off. On, the platform asks [`crate::wasm_gated`] about
+   /// each message it applies to.
+   fn message_gate(&self, _gate: MessageGate, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
