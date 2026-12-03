@@ -16,7 +16,7 @@ use crate::{
 /// How many quick reactions Phoenix ships.
 pub const SHIPPED: u8 = 3;
 /// The steps the iterator's stores and the collect's call span.
-const REACH: usize = 8;
+const REACH: usize = 10;
 
 /// The address of the four code bytes that hold the hover bar's quick
 /// reaction count, an `imm32` on x86-64 and a `movz` on arm64.
@@ -29,18 +29,32 @@ const REACH: usize = 8;
 /// `composer_shortcodes.rs` location in that function, so it is found among
 /// the chat list's callees.
 pub fn quick_reaction_take(ix: &Index<'_>) -> Found<usize> {
-   let mut callees = ix
-      .source("chat/list.rs")
+   let takes = |mut callees: Vec<usize>| {
+      callees.sort_unstable();
+      callees.dedup();
+      callees
+         .into_iter()
+         .filter_map(|callee| take_site(ix, &ix.func(callee).ok()?))
+         .collect::<Vec<_>>()
+   };
+   let direct = takes(
+      ix.source("chat/list.rs")
+         .iter()
+         .flat_map(Func::calls)
+         .collect(),
+   );
+   if !direct.is_empty() {
+      return crate::one("quick reaction take", &direct);
+   }
+   // Newer builds call the builder two calls down from the chat state.
+   let deeper = ix
+      .source("chat/state.rs")
       .iter()
       .flat_map(Func::calls)
-      .collect::<Vec<_>>();
-   callees.sort_unstable();
-   callees.dedup();
-   let takes = callees
-      .into_iter()
-      .filter_map(|callee| take_site(ix, &ix.func(callee).ok()?))
-      .collect::<Vec<_>>();
-   crate::one("quick reaction take", &takes)
+      .filter_map(|callee| ix.func(callee).ok())
+      .flat_map(|func| func.calls())
+      .collect();
+   crate::one("quick reaction take", &takes(deeper))
 }
 
 /// The count the take's code bytes hold.
@@ -112,9 +126,16 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
          )
       },
       Op::Imm { reg, value } if value == three => {
-         let stored = steps[at + 1..].iter().position(
-            |step| matches!(step.op, Op::Store { value: Value::Reg(from), .. } if from == reg),
-         )?;
+         let stored = steps[at + 1..].iter().position(|step| {
+            match step.op {
+               Op::Store {
+                  value: Value::Reg(from),
+                  ..
+               } => from == reg,
+               Op::StorePair { values, .. } => values[1] == reg,
+               _ => false,
+            }
+         })?;
          if steps[at + 1..at + 1 + stored]
             .iter()
             .any(|step| step.writes & (1 << reg) != 0)
@@ -125,14 +146,22 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
       },
       _ => return None,
    };
-   let Op::Store {
-      base,
-      offset: field,
-      size: 8,
-      ..
-   } = steps[store].op
-   else {
-      return None;
+   // PE arm64 pairs the count with the iterator field before it, `stp x8,
+   // x11`.
+   let (base, field) = match steps[store].op {
+      Op::Store {
+         base,
+         offset,
+         size: 8,
+         ..
+      } => (base, offset),
+      Op::StorePair {
+         base,
+         offset,
+         size: 8,
+         ..
+      } => (base, offset + 8),
+      _ => return None,
    };
    let call = store
       + steps[store..]
@@ -166,7 +195,12 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
    if field <= start {
       return None;
    }
-   let mut laid_out = false;
+   // PE arm64 lays the iterator out between loading the count and storing
+   // it, next to unrelated drop flags.
+   let mut laid_out = steps[at..store].iter().any(|step| {
+      matches!(step.op, Op::Store { base: to, offset, .. } | Op::StorePair { base: to, offset, .. }
+         if to == base && offset == start)
+   });
    for step in steps[..at].iter().rev() {
       let offset = match step.op {
          Op::Store {

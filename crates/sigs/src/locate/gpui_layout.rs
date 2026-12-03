@@ -251,9 +251,13 @@ fn option_string_field(ix: &Index<'_>, setter: usize) -> Option<usize> {
             ) => (rt, rn, imm),
             _ => return None,
          };
+         // Windows arm64 schedules up to three unrelated loads before the test.
          let none = steps[at + 1..]
             .iter()
-            .take(2)
+            .take(5)
+            .take_while(|next| {
+               next.op == (Op::Cmp { reg, value: 0xFF }) || next.writes & (1 << reg) == 0
+            })
             .any(|next| next.op == (Op::Cmp { reg, value: 0xFF }));
          (none && off_stack(ix, &regs[at], base) && offset > 0)
             .then(|| usize::try_from(offset).ok())?

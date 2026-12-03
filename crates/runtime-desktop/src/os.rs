@@ -17,7 +17,7 @@ pub trait DesktopOs {
 
    /// The calling thread's id as the OS and debuggers show it.
    #[cfg_attr(
-      not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), target_os = "macos")),
+      not(any(x86_desktop, target_os = "macos", windows)),
       expect(dead_code, reason = "phoenix.native.hook, its one reader, has no arm64 Linux stub")
    )]
    fn current_thread_id() -> u32;
@@ -136,7 +136,7 @@ mod windows {
       }
 
       fn image_base(image: &Image<'_>) -> usize {
-         image.pdata.map_or(0, |(base, ..)| base)
+         image.pdata.map_or(0, |pdata| pdata.image_base)
       }
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {

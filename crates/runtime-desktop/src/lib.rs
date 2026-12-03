@@ -212,10 +212,9 @@ struct HealthReply {
 }
 
 /// Whether Discord's code is x86-64, which every locator in
-/// `phoenix_sigs::desktop` and `http` decodes. macOS Phoenix is arm64 only, so
-/// there they are never run, an x86 patch can never land in arm64 code, and
-/// what they locate stays off.
-pub(crate) const X86_CODE: bool = cfg!(all(target_arch = "x86_64", not(target_os = "macos")));
+/// `phoenix_sigs::desktop` and `http` decodes. On arm64 they are never run, so
+/// an x86 patch can never land in arm64 code, and what they locate stays off.
+pub(crate) const X86_CODE: bool = cfg!(target_arch = "x86_64");
 
 /// The hooked function `hooked` returned as `F`, or `None` after logging the
 /// error after `what`.

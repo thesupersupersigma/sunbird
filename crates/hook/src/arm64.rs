@@ -4,7 +4,10 @@
 
 use std::ops::Range;
 
-use crate::image::Image;
+use crate::image::{
+   Format,
+   Image,
+};
 
 /// A register number, 31 for `sp`/`xzr` depending on the instruction.
 pub type Reg = u8;
@@ -689,11 +692,32 @@ fn veneer_target(image: &Image<'_>, target: usize) -> Option<usize> {
    if image.function_starts.is_some() {
       return None;
    }
+   if image.format == Format::Pe {
+      return thunk_target(image, target);
+   }
    let word = u32::from_le_bytes(image.read(target, 4)?.try_into().ok()?);
    match decode(word, target) {
       Insn::B { target: behind } if behind != target => Some(behind),
       _ => None,
    }
+}
+
+/// Where the PE range extension thunk at `target` jumps. The MSVC and lld
+/// linkers put `adrp x16, P; add x16, x16, #lo; br x16` between a `bl` and
+/// a callee past its 128 MB reach.
+#[must_use]
+pub fn thunk_target(image: &Image<'_>, target: usize) -> Option<usize> {
+   let word = |at: usize| Some(u32::from_le_bytes(image.read(at, 4)?.try_into().ok()?));
+   let Insn::Adrp { rd, page } = decode(word(target)?, target) else {
+      return None;
+   };
+   let Insn::AddImm { rd: added, rn, imm } = decode(word(target + 4)?, target + 4) else {
+      return None;
+   };
+   let Insn::Br { rn: branch } = decode(word(target + 8)?, target + 8) else {
+      return None;
+   };
+   (matches!(rd, 16 | 17) && added == rd && rn == rd && branch == rd).then(|| page + imm)
 }
 
 fn build_ref_index(image: &Image<'_>, base: usize, max_end: usize) -> Option<Vec<u64>> {
@@ -876,7 +900,7 @@ pub fn sret_callee(detour: usize, return_arg: Option<u32>) -> Vec<u8> {
 
 /// The argument registers an [`observe_stub`] saves for its observer, as they
 /// were on entry.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 #[repr(C)]
 pub struct Regs {
    /// `x0` to `x8`, `x8` holding the return slot of a large return.
@@ -886,7 +910,7 @@ pub struct Regs {
    pub v:   [u128; 8],
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 impl Regs {
    /// The first four integer arguments, `x0` to `x3`.
    #[must_use]
@@ -897,7 +921,7 @@ impl Regs {
 
 /// Called on every entry of an observed function, on the caller's thread,
 /// with the context passed to [`observe`]. It must not unwind.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
 
 /// Code that saves `x0` to `x8`, `x30` and `q0` to `q7` as a `Regs`, calls
@@ -955,7 +979,7 @@ pub fn observe_stub(observer: usize, ctx: usize, slot: usize) -> Vec<u8> {
 /// # Safety
 ///
 /// `addr` starts a function.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
 pub unsafe fn observe(
    image: &Image<'static>,
    addr: usize,

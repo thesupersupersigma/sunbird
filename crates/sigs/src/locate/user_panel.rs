@@ -78,26 +78,31 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
       return Err("no argument registers".to_owned());
    };
    // The prologue keeps the slot in the frame, on arm64 by way of a
-   // callee-saved register.
+   // callee-saved register. Windows arm64 frames over a page address their
+   // locals from a copy of `sp` taken after `__chkstk`.
+   let prologue = &steps[..steps.len().min(PROLOGUE)];
+   let sp_copy = prologue.iter().find_map(|step| {
+      match step.op {
+         Op::Move { dst, src } if src == isa.sp() && isa == Isa::Aarch64 => Some(dst),
+         _ => None,
+      }
+   });
    let mut saves = Vec::new();
-   flow::follow(
-      isa,
-      &steps[..steps.len().min(PROLOGUE)],
-      slot_reg,
-      |step, holds| {
-         if let Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset,
-            size: 8,
-         } = step.op
-            && holds(reg)
-            && (base == isa.sp() || isa == (Isa::X86_64 { win64: true }) && base == RBP)
-         {
-            saves.push((base, offset));
-         }
-      },
-   );
+   flow::follow(isa, prologue, slot_reg, |step, holds| {
+      if let Op::Store {
+         value: Value::Reg(reg),
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && holds(reg)
+         && (base == isa.sp()
+            || Some(base) == sp_copy
+            || isa == (Isa::X86_64 { win64: true }) && base == RBP)
+      {
+         saves.push((base, offset));
+      }
+   });
    let [(frame, slot)] = saves[..] else {
       return Err(format!("{} saves of the return slot, not 1", saves.len()));
    };
@@ -129,6 +134,25 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          }
       }
    };
+   // Whether the setup leaves `reg` reloaded from the saved slot, directly or
+   // through a callee-saved register Windows arm64 reloads it into earlier.
+   let reloads = |before: &[Step], setup: &[Step], reg: Reg| {
+      let reload = |reg| {
+         Op::Load {
+            reg,
+            base: frame,
+            offset: slot,
+            size: 8,
+         }
+      };
+      match last_write(setup, reg).map(|(_, op)| op) {
+         Some(op) if op == reload(reg) => true,
+         Some(Op::Move { src, .. }) if isa == Isa::Aarch64 => {
+            last_write(before, src).map(|(_, op)| op) == Some(reload(src))
+         },
+         _ => false,
+      }
+   };
    let sites = steps
       .iter()
       .enumerate()
@@ -136,13 +160,7 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          let setup = setup(at);
          matches!(call.op, Op::Call(_))
             && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
-            && last_write(setup, slot_reg).map(|(_, op)| op)
-               == Some(Op::Load {
-                  reg:    slot_reg,
-                  base:   frame,
-                  offset: slot,
-                  size:   8,
-               })
+            && reloads(&steps[..at], setup, slot_reg)
             && local(setup, div_reg)
             && local(setup, rc_reg)
       })

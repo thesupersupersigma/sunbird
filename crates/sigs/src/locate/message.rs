@@ -386,7 +386,11 @@ pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
    };
    Ok(MessageWriter {
       serialize,
-      dealloc: dealloc(ix)?,
+      dealloc: dealloc(ix).or_else(|err| {
+         // Newer macOS builds' string drops don't single it out.
+         let gpui = super::gpui::gpui(ix).map_err(|_| err)?;
+         super::http::host_allocator(ix, gpui.alloc_or_oom).map(|(_, dealloc)| dealloc)
+      })?,
       message_id,
    })
 }

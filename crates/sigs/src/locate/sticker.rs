@@ -132,7 +132,12 @@ fn gates(ix: &Index<'_>, press: &Func<'_>) -> Option<[Step; 2]> {
          return None;
       };
       let next = steps.iter().position(|step| step.at == second)?;
-      let (no_select, again) = tested(next, NO_SELECT)?;
+      // macOS spills the item to the frame first.
+      let spills = steps[next..]
+         .iter()
+         .take_while(|step| matches!(step.op, Op::Store { base, .. } if base == ix.isa.sp()))
+         .count();
+      let (no_select, again) = tested(next + spills, NO_SELECT)?;
       (branches_on(needs_nitro, first, false) && branches_on(no_select, again, true))
          .then_some([needs_nitro, no_select])
    })

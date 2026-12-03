@@ -35,8 +35,9 @@ pub struct DismissStack {
    pub on_dismiss: usize,
 }
 
-/// The element name User Settings gives its modal.
-const MODAL: &[u8] = b"connection-verify-error";
+/// Element names of modals User Settings registers, tried in order. macOS
+/// builds from 2498 no longer register the first.
+const MODALS: [&[u8]; 2] = [b"connection-verify-error", b"oauth2-authorize-page"];
 /// The global every registration reads.
 const STACKS: &[u8] = b"mana_gpui::components::dismiss::Stacks";
 /// The closure sizes a vtable is believed for.
@@ -58,72 +59,80 @@ pub fn dismiss_stack(ix: &Index<'_>) -> Found<DismissStack> {
       ix.isa.arg(0).ok_or("no config argument register")?,
    );
    let registrars = ix.literal(STACKS);
-   let mut found = Vec::new();
-   for name in ix.text(MODAL) {
-      for (site, _) in ix.loads_of(name..name + 1) {
-         let Some(func) = ix.function(site) else {
-            continue;
-         };
-         let steps = func.steps();
-         let Some(at) = steps.iter().position(|step| {
-            step.at == site && matches!(step.op, Op::Addr { reg, .. } if reg == name_arg)
-         }) else {
-            continue;
-         };
-         let mut kind = None;
-         let mut calls = Vec::new();
-         // Where the config register last pointed before each call, `build`'s
-         // return slot and then `register`'s first argument.
-         let mut configs = Vec::new();
-         let mut config = None;
-         for (index, step) in steps.iter().enumerate() {
-            if let Op::Call(callee) = step.op
-               && index >= at
-            {
-               calls.push(callee);
-               configs.push(config.take());
-               if calls.len() == 2 {
-                  break;
+   let registrations = |modal: &[u8]| {
+      let mut found = Vec::new();
+      for name in ix.text(modal) {
+         for (site, _) in ix.loads_of(name..name + 1) {
+            let Some(func) = ix.function(site) else {
+               continue;
+            };
+            let steps = func.steps();
+            let Some(at) = steps.iter().position(|step| {
+               step.at == site && matches!(step.op, Op::Addr { reg, .. } if reg == name_arg)
+            }) else {
+               continue;
+            };
+            let mut kind = None;
+            let mut calls = Vec::new();
+            // Where the config register last pointed before each call, `build`'s
+            // return slot and then `register`'s first argument.
+            let mut configs = Vec::new();
+            let mut config = None;
+            for (index, step) in steps.iter().enumerate() {
+               if let Op::Call(callee) = step.op
+                  && index >= at
+               {
+                  calls.push(callee);
+                  configs.push(config.take());
+                  if calls.len() == 2 {
+                     break;
+                  }
+                  continue;
                }
+               let reg = if calls.is_empty() {
+                  out_reg
+               } else {
+                  config_reg
+               };
+               if step.writes & 1 << reg != 0 {
+                  config = match step.op {
+                     Op::Offset { base, offset, .. } => Some((base, offset)),
+                     Op::Move { src, .. } => Some((src, 0)),
+                     _ => None,
+                  };
+               }
+               if index >= at
+                  && calls.is_empty()
+                  && let Op::Imm { reg, value } = step.op
+                  && reg == kind_arg
+               {
+                  kind = u8::try_from(value).ok();
+               }
+            }
+            let (Some(kind), [build, register]) = (kind, calls.as_slice()) else {
+               continue;
+            };
+            let passes = matches!(configs[..], [Some(filled), Some(passed)] if filled == passed);
+            if !passes && !reaches(ix, *register, &registrars, 2) {
                continue;
             }
-            let reg = if calls.is_empty() {
-               out_reg
-            } else {
-               config_reg
-            };
-            if step.writes & 1 << reg != 0 {
-               config = match step.op {
-                  Op::Offset { base, offset, .. } => Some((base, offset)),
-                  Op::Move { src, .. } => Some((src, 0)),
-                  _ => None,
-               };
+            if let Some(on_dismiss) = on_dismiss_vtable(ix, *build) {
+               found.push(DismissStack {
+                  build: *build,
+                  register: *register,
+                  kind,
+                  on_dismiss,
+               });
             }
-            if index >= at
-               && calls.is_empty()
-               && let Op::Imm { reg, value } = step.op
-               && reg == kind_arg
-            {
-               kind = u8::try_from(value).ok();
-            }
-         }
-         let (Some(kind), [build, register]) = (kind, calls.as_slice()) else {
-            continue;
-         };
-         let passes = matches!(configs[..], [Some(filled), Some(passed)] if filled == passed);
-         if !passes && !reaches(ix, *register, &registrars, 2) {
-            continue;
-         }
-         if let Some(on_dismiss) = on_dismiss_vtable(ix, *build) {
-            found.push(DismissStack {
-               build: *build,
-               register: *register,
-               kind,
-               on_dismiss,
-            });
          }
       }
-   }
+      found
+   };
+   let mut found = MODALS
+      .into_iter()
+      .map(registrations)
+      .find(|found| !found.is_empty())
+      .unwrap_or_default();
    found.sort_unstable_by_key(|stack| stack.build);
    found.dedup();
    crate::one("User Settings' dismiss stack registration", &found)

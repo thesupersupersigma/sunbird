@@ -23,6 +23,11 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::{
+   CodePatch,
+   apply_all,
+   channel::HandleGate,
+};
 
 /// `f32 width(&RootModel, &App)`, and `column`'s same signature.
 type WidthFn = unsafe extern "C" fn(*const c_void, *const c_void) -> f32;
@@ -43,6 +48,8 @@ static COLUMN: OnceLock<WidthFn> = OnceLock::new();
 static PUBLISH: OnceLock<PublishFn> = OnceLock::new();
 static RAIL: OnceLock<RailFn> = OnceLock::new();
 static COVERED: OnceLock<CoveredFn> = OnceLock::new();
+/// The flag load to rewrite on builds that inline the gate into the render.
+static FLAG: OnceLock<CodePatch> = OnceLock::new();
 /// Whether every function was hooked, so collapsing can take effect.
 static READY: AtomicBool = AtomicBool::new(false);
 /// Plugins holding the sidebar collapsed.
@@ -85,7 +92,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.publish,
          publish_detour as *const () as usize,
       )
-      && hook_covered(image, found.covered, found.covered_site);
+      && match found.gate {
+         HandleGate::Call { covered, site } => hook_covered(image, covered, site),
+         HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
+      };
    READY.store(hooked, Ordering::Release);
 }
 
@@ -165,6 +175,14 @@ pub fn collapse(hold: bool) -> bool {
    };
    let collapsed = *holders > 0;
    let changed = COLLAPSED.swap(collapsed, Ordering::AcqRel) != collapsed;
+   if changed && let (Some(patch), Some(state)) = (FLAG.get(), phoenix_runtime::state()) {
+      // SAFETY: the patch is one aligned arm64 instruction, so a thread at the
+      // load runs the old or the new one whole, and both leave a bool.
+      let written = unsafe { apply_all(&state.image, std::slice::from_ref(patch), collapsed) };
+      if let Err(err) = written {
+         log::error!("channel sidebar: handle flag: {err}");
+      }
+   }
    drop(holders);
    if changed {
       crate::accessories::invalidate_discord_windows();

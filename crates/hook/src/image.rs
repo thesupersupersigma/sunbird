@@ -59,7 +59,7 @@ pub(crate) fn absolute_jump(to: usize) -> [u8; ABSOLUTE_JUMP_LEN] {
 }
 
 /// `len` fresh read-write-execute bytes at `at`, or anywhere when `at` is 0.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(windows)]
 pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    // SAFETY: asks for a fresh mapping at a free address, or fails.
    let page = unsafe {
@@ -74,7 +74,7 @@ pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
 }
 
 /// `len` fresh read-write-execute bytes, near `at` when the kernel can.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
    let page = unsafe {
@@ -98,7 +98,7 @@ const fn free_exec(_: usize, _: usize) {
 
 /// Releases a mapping [`alloc_exec`] made at the wrong place: the kernel takes
 /// the address as a hint and maps elsewhere when it is taken.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 fn free_exec(addr: usize, len: usize) {
    // SAFETY: unmaps the fresh mapping nothing else uses.
    unsafe { libc::munmap(addr as *mut c_void, len) };
@@ -212,10 +212,8 @@ pub struct Image<'a> {
    /// through this table, so it carries the function starts `.eh_frame_hdr`
    /// holds on other targets.
    pub arm_exidx:       Option<(usize, usize)>,
-   /// PE64 exception directory `(image_base, pdata_addr, pdata_len)` holding
-   /// sorted 12-byte `RUNTIME_FUNCTION` `{begin_rva, end_rva, unwind_rva}`
-   /// entries.
-   pub pdata:           Option<(usize, usize, usize)>,
+   /// PE64 exception directory, the function table on Windows.
+   pub pdata:           Option<Pdata>,
    /// Width of a pointer in this image, 4 for 32-bit and 8 for 64-bit. A file
    /// parsed offline keeps the target's width, not the host's.
    pub pointer_width:   usize,
@@ -893,6 +891,8 @@ pub(crate) mod win32 {
          read: *mut usize,
       ) -> i32;
       pub fn GetSystemInfo(info: *mut SystemInfo);
+      #[cfg(target_arch = "aarch64")]
+      pub fn FlushInstructionCache(process: *mut c_void, addr: *const c_void, size: usize) -> i32;
       pub fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32)
       -> *mut c_void;
       pub fn VirtualProtect(
@@ -999,10 +999,11 @@ impl Image<'static> {
          0x020B => {
             // PE32+: Exception directory is data directory index 3 at optional
             // header offset 112 + 3*8.
+            let machine = u16::from_le_bytes(nt[4..6].try_into().ok()?);
             let pdata = opt.get(136..144).and_then(|dir| {
                let rva = usize::try_from(u32::from_le_bytes(dir[0..4].try_into().ok()?)).ok()?;
                let len = usize::try_from(u32::from_le_bytes(dir[4..8].try_into().ok()?)).ok()?;
-               (rva != 0 && len >= 12).then_some((base, base + rva, len))
+               Pdata::new(machine, base, base + rva, len)
             });
             (8, pdata)
          },
@@ -1163,7 +1164,7 @@ impl Image<'static> {
       // SAFETY: aligned words in this module, under the caller's guarantee.
       unsafe { self.swap_words(&writes) }?;
       // SAFETY: the range was just written and stays mapped.
-      #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+      #[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
       unsafe {
          flush_icache(addr, bytes.len());
       }
@@ -1483,11 +1484,22 @@ unsafe fn flush_icache(addr: usize, len: usize) {
    unsafe { __clear_cache(addr as *mut _, (addr + len) as *mut _) };
 }
 
+/// As the Linux `flush_icache`.
+///
+/// # Safety
+///
+/// `addr..addr + len` is mapped.
+#[cfg(all(windows, target_arch = "aarch64"))]
+unsafe fn flush_icache(addr: usize, len: usize) {
+   // SAFETY: forwarded from the caller.
+   unsafe { win32::FlushInstructionCache(win32::GetCurrentProcess(), addr as *const c_void, len) };
+}
+
 /// `code` in executable memory, bump-allocated out of shared slabs so hooks
-/// and sret thunks don't each burn a fresh page. Linux has no `MAP_JIT`, so
-/// the slab stays writable and executable.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn jit_copy(code: &[u8]) -> Option<usize> {
+/// and sret thunks don't each burn a fresh page. Linux and Windows have no
+/// `MAP_JIT`, so the slab stays writable and executable.
+#[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
+pub(crate) fn jit_copy(code: &[u8]) -> Option<usize> {
    use std::sync::{
       Mutex,
       PoisonError,
@@ -1508,22 +1520,28 @@ fn jit_copy(code: &[u8]) -> Option<usize> {
       .is_none_or(|slab| slab.used.saturating_add(aligned) > slab.cap);
    if needs_new {
       let cap = aligned.max(SLAB_SIZE);
-      // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
-      let page = unsafe {
-         libc::mmap(
-            std::ptr::null_mut(),
-            cap,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-         )
+      #[cfg(windows)]
+      let page = alloc_exec(0, cap)?;
+      #[cfg(target_os = "linux")]
+      let page = {
+         // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
+         let page = unsafe {
+            libc::mmap(
+               std::ptr::null_mut(),
+               cap,
+               libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+               libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+               -1,
+               0,
+            )
+         };
+         if page == libc::MAP_FAILED {
+            return None;
+         }
+         page as usize
       };
-      if page == libc::MAP_FAILED {
-         return None;
-      }
       *pool = Some(Slab {
-         base: page as usize,
+         base: page,
          used: 0,
          cap,
       });
@@ -1772,15 +1790,8 @@ impl Image<'_> {
       let mut found = Vec::new();
       let starts: Vec<usize> = if let Some(starts) = &self.function_starts {
          starts.starts(self).to_vec()
-      } else if let Some((image_base, base, len)) = self.pdata {
-         let field = |at: usize| self.read_u32(at).map(|value| value as usize);
-         for index in 0..len / 12 {
-            if let (Some(start), Some(end)) =
-               (field(base + index * 12), field(base + index * 12 + 4))
-            {
-               found.push((image_base + start, image_base + end));
-            }
-         }
+      } else if let Some(pdata) = self.pdata {
+         found.extend((0..pdata.count()).filter_map(|index| pdata.bounds(self, index)));
          found.sort_unstable();
          return found;
       } else if let Some((base, len)) = self.arm_exidx {
@@ -1867,10 +1878,8 @@ impl Image<'_> {
          return Some(starts[index]);
       }
 
-      if let Some((image_base, base, len)) = self.pdata {
-         return self
-            .pdata_bounds(image_base, base, len / 12, addr)
-            .map(|(start, _)| start);
+      if let Some(pdata) = self.pdata {
+         return pdata.containing(self, addr).map(|(start, _)| start);
       }
 
       if let Some((base, len)) = self.arm_exidx {
@@ -1908,8 +1917,8 @@ impl Image<'_> {
             .min(section.addr + section.bytes.len());
          return (addr < end).then_some((starts[index], end));
       }
-      if let Some((image_base, base, len)) = self.pdata {
-         return self.pdata_bounds(image_base, base, len / 12, addr);
+      if let Some(pdata) = self.pdata {
+         return pdata.containing(self, addr);
       }
       let (start, fde) = self.eh_frame_entry(addr)?;
       let end = start.checked_add(self.fde_range(fde, start)?)?;
@@ -2006,22 +2015,95 @@ impl Image<'_> {
          }
       }
    }
+}
 
-   /// Binary search over PE64 `.pdata`, whose `count` `RUNTIME_FUNCTION`
-   /// entries are 12 bytes (`begin_rva`, `end_rva`, `unwind_rva`), sorted by
-   /// `begin_rva`.
-   fn pdata_bounds(
-      &self,
-      image_base: usize,
-      base: usize,
-      count: usize,
-      addr: usize,
-   ) -> Option<(usize, usize)> {
-      let rva = addr.checked_sub(image_base)?;
-      let field = |at: usize| self.read_u32(at).map(|value| value as usize);
-      let index = last_at_or_below(count, |index| field(base + index * 12), rva)?;
-      let (start, end) = (field(base + index * 12)?, field(base + index * 12 + 4)?);
-      (rva < end).then_some((image_base + start, image_base + end))
+/// The `RUNTIME_FUNCTION` entries of a PE64 `.pdata`, sorted by start RVA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pdata {
+   pub image_base: usize,
+   pub addr:       usize,
+   pub len:        usize,
+   kind:           PdataKind,
+}
+
+/// x64 entries are `{begin, end, unwind}`, 12 bytes. ARM64 ones are 8 bytes,
+/// `{begin, unwind}`, and keep the function's length in packed unwind data or
+/// the `.xdata` record `unwind` points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdataKind {
+   X64,
+   Arm64,
+}
+
+impl Pdata {
+   const MACHINE_AMD64: u16 = 0x8664;
+   const MACHINE_ARM64: u16 = 0xAA64;
+
+   /// The exception directory of a PE with machine `machine`, or `None` when it
+   /// is empty or the machine has no table this reads.
+   #[must_use]
+   pub const fn new(machine: u16, image_base: usize, addr: usize, len: usize) -> Option<Self> {
+      let kind = match machine {
+         Self::MACHINE_AMD64 => PdataKind::X64,
+         Self::MACHINE_ARM64 => PdataKind::Arm64,
+         _ => return None,
+      };
+      let pdata = Self {
+         image_base,
+         addr,
+         len,
+         kind,
+      };
+      if addr == image_base || pdata.count() == 0 {
+         return None;
+      }
+      Some(pdata)
+   }
+
+   #[must_use]
+   pub const fn count(&self) -> usize {
+      self.len / self.stride()
+   }
+
+   const fn stride(&self) -> usize {
+      match self.kind {
+         PdataKind::X64 => 12,
+         PdataKind::Arm64 => 8,
+      }
+   }
+
+   fn begin(&self, image: &Image<'_>, index: usize) -> Option<usize> {
+      let rva = image.read_u32(self.addr + index * self.stride())?;
+      Some(self.image_base + rva as usize)
+   }
+
+   /// `[start, end)` of entry `index`.
+   #[must_use]
+   pub fn bounds(&self, image: &Image<'_>, index: usize) -> Option<(usize, usize)> {
+      let start = self.begin(image, index)?;
+      let second = image.read_u32(self.addr + index * self.stride() + 4)?;
+      let len = match self.kind {
+         PdataKind::X64 => (second as usize).checked_sub(start - self.image_base)?,
+         // Flag 0 points at `.xdata`, whose first word holds the length in its
+         // low 18 bits. Flags 1 and 2 pack it into bits 2 to 12. Both count
+         // 4-byte instructions.
+         PdataKind::Arm64 => {
+            match second & 3 {
+               0 => (image.read_u32(self.image_base + second as usize)? & 0x3_FFFF) as usize * 4,
+               1 | 2 => ((second >> 2) & 0x7FF) as usize * 4,
+               _ => return None,
+            }
+         },
+      };
+      Some((start, start + len))
+   }
+
+   /// Bounds of the entry holding `addr`, by binary search on the starts.
+   #[must_use]
+   pub fn containing(&self, image: &Image<'_>, addr: usize) -> Option<(usize, usize)> {
+      let index = last_at_or_below(self.count(), |index| self.begin(image, index), addr)?;
+      let (start, end) = self.bounds(image, index)?;
+      (addr < end).then_some((start, end))
    }
 }
 

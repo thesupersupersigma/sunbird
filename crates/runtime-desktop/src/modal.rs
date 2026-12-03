@@ -439,7 +439,7 @@ struct RawVecAny {
 }
 
 /// `Workspace::render_overlays(sret, .., window, cx)`, which builds have given
-/// five and nine arguments. The detour takes and forwards the twelve the
+/// four and five arguments. The detour takes and forwards the twelve the
 /// locator allows, and a function never reads the extra ones.
 type OverlayRenderFn = unsafe extern "C" fn(
    sret: *mut RawVecAny,
@@ -2482,9 +2482,8 @@ unsafe extern "C" fn overlay_render_detour(
 
 static NOT_A_VEC: AtomicBool = AtomicBool::new(false);
 
-/// Whether `sret` holds a `Vec<AnyElement>` header. On Windows build 2383 the
-/// located `render_overlays` sometimes writes one `AnyElement` there instead,
-/// whose vtable reads as the length, and pushing onto that writes out of bounds.
+/// Whether `sret` holds a plausible `Vec<AnyElement>` header, checked before
+/// anything is pushed onto it.
 const fn holds_vec(sret: *const RawVecAny) -> bool {
    if sret.is_null() {
       return false;

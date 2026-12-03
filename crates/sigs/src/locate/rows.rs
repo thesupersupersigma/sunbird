@@ -127,7 +127,22 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
       return Err("no argument registers".to_owned());
    };
    let anchors = ix.text(MEMBER_ID);
-   let func = one_loader(ix, &anchors, "member row")?;
+   // Other views format the same id, but only the list's row hands it to the
+   // closure adding the name.
+   crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
+      member_row_in(ix, func, &anchors, env_arg, id_arg)
+   })
+}
+
+/// [`member_row`] in one function loading the id template.
+fn member_row_in(
+   ix: &Index<'_>,
+   func: Func<'_>,
+   anchors: &[usize],
+   env_arg: Reg,
+   id_arg: Reg,
+) -> Found<MemberRow> {
+   let isa = ix.isa;
    let code = Code::new(ix, func.flat_steps());
    let template = code
       .steps
@@ -213,10 +228,16 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool) -> Found<MemberName> 
    let calls = (0..code.steps.len())
       .filter_map(|at| Some((at, callee(&code.steps[at])?, code.stack(at, env_arg, 0)?)))
       .filter(|&(at, _, slot)| {
+         // macOS copies each half as two 8-byte stores.
          let copied = |half: isize| {
             (at.saturating_sub(NEAR)..at).any(|copy| {
-               matches!(vector(ix, &code.steps[copy]), Some((false, _, base, offset))
-                  if code.stack(copy, base, offset) == Some(slot + half))
+               let stored = match (vector(ix, &code.steps[copy]), store(&code.steps[copy])) {
+                  (Some((false, _, base, offset)), _) | (_, Some((_, base, offset))) => {
+                     code.stack(copy, base, offset)
+                  },
+                  _ => None,
+               };
+               stored == Some(slot + half)
             })
          };
          copied(0) && copied(16)
@@ -371,15 +392,24 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
 }
 
 /// Whether `target` can be `Div::child::<AnyElement>`, which on arm64 keeps
-/// `x0` and `x8` and converts the child.
+/// `x0` and `x8` and converts the child. Windows spills `x0` to the frame.
 fn is_child(ix: &Index<'_>, target: usize) -> bool {
    ix.isa != Isa::Aarch64
       || ix.func(target).is_ok_and(|child| {
          let head = child.head(10);
          let keeps = |reg| {
-            head
-               .iter()
-               .any(|step| matches!(step.op, Op::Move { src, .. } if src == reg))
+            head.iter().any(|step| {
+               match step.op {
+                  Op::Move { src, .. } => src == reg,
+                  Op::Store {
+                     value: Value::Reg(value),
+                     base: 29,
+                     size: 8,
+                     ..
+                  } => value == reg,
+                  _ => false,
+               }
+            })
          };
          child.size() / 4 <= 64 && keeps(0) && keeps(8)
       })
@@ -456,7 +486,8 @@ fn dm_props(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
 
 /// Whether `reg` is tested as an `Option` tag within 4 steps of `from`, or
 /// of its reload after a spill to the stack while it lives (macOS keeps it in a
-/// callee-saved register and spills it long after).
+/// callee-saved register and spills it long after, Windows spills it below
+/// `x29`).
 fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
    let within = |from: usize, reg: Reg| {
       for step in steps.iter().skip(from).take(4) {
@@ -474,9 +505,12 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
       step.writes & 1 << reg == 0
          && !(flow::calls(step) && Isa::Aarch64.caller_saved() & 1 << reg != 0)
    };
+   let frame = |base: Reg| base == 31 || base == 29;
    let spill = steps.iter().skip(from).take_while(live).find_map(|step| {
       match (store(step), step.op) {
-         (Some((value, 31, offset)), _) if value == reg => Some(offset),
+         (Some((value, base, offset)), _) if value == reg && frame(base) => {
+            Some((base, offset))
+         },
          (
             _,
             Op::StorePair {
@@ -487,8 +521,8 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
             },
          ) => {
             (first == reg)
-               .then_some(offset)
-               .or_else(|| (second == reg).then_some(offset + 8))
+               .then_some((31, offset))
+               .or_else(|| (second == reg).then_some((31, offset + 8)))
          },
          _ => None,
       }
@@ -496,14 +530,15 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
    within(from, reg)
       || spill.is_some_and(|spill| {
          steps.iter().enumerate().skip(from).any(|(at, step)| {
-            matches!(load(step), Some((loaded, 31, offset)) if offset == spill && within(at + 1, loaded))
+            matches!(load(step), Some((loaded, base, offset))
+               if (base, offset) == spill && within(at + 1, loaded))
          })
       })
 }
 
 /// The call from `from` on whose return slot holds what is at the stack
 /// address `slot` at `steps[at]`, directly or copied through a vector
-/// register once.
+/// register once, or on macOS through a general register.
 fn returned_into(
    ix: &Index<'_>,
    code: &Code,
@@ -534,10 +569,29 @@ fn returned_into(
          })?;
          return returned_into(ix, code, from, load, source, true);
       }
-      if let Op::Store { base, offset, .. } = step.op
+      if let Op::Store {
+         value,
+         base,
+         offset,
+         ..
+      } = step.op
          && code.stack(index, base, offset) == Some(slot)
       {
-         return None;
+         let Value::Reg(held) = value else {
+            return None;
+         };
+         if copied || store(step).is_none() {
+            return None;
+         }
+         let (copy, source) = (from..index).rev().find_map(|earlier| {
+            match load(&code.steps[earlier])? {
+               (loaded, base, offset) if loaded == held => {
+                  Some((earlier, code.stack(earlier, base, offset)?))
+               },
+               _ => None,
+            }
+         })?;
+         return returned_into(ix, code, from, copy, source, true);
       }
    }
    None
@@ -594,6 +648,16 @@ fn vector(ix: &Index<'_>, step: &Step) -> Option<(bool, usize, Reg, isize)> {
 /// The one function loading any of `anchors`, an arm64 outlined stub's
 /// callers in its place.
 fn one_loader<'ix>(ix: &'ix Index<'_>, anchors: &[usize], what: &str) -> Found<Func<'ix>> {
+   let funcs = loaders(ix, anchors);
+   match funcs[..] {
+      [func] => Ok(func),
+      _ => Err(format!("{what} matched {} times", funcs.len())),
+   }
+}
+
+/// The functions loading any of `anchors`, an arm64 outlined stub's callers in
+/// its place.
+fn loaders<'ix>(ix: &'ix Index<'_>, anchors: &[usize]) -> Vec<Func<'ix>> {
    let mut funcs = anchors
       .iter()
       .flat_map(|&anchor| {
@@ -605,10 +669,7 @@ fn one_loader<'ix>(ix: &'ix Index<'_>, anchors: &[usize], what: &str) -> Found<F
       .collect::<Vec<_>>();
    funcs.sort_unstable_by_key(|func| func.start);
    funcs.dedup_by_key(|func| func.start);
-   match funcs[..] {
-      [func] => Ok(func),
-      _ => Err(format!("{what} matched {} times", funcs.len())),
-   }
+   funcs
 }
 
 /// Whether x86 functions `first` and `second` run the same instructions up

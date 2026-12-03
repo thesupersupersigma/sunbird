@@ -36,13 +36,19 @@ pub mod x86;
 pub type Inline = shadowhook::ShadowHook;
 
 /// A function `observe` redirects through its stub, on x86-64 or arm64.
-#[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+   x86_desktop,
+   all(any(target_os = "macos", windows), target_arch = "aarch64")
+))]
 pub struct Observed {
    addr: usize,
    hook: Inline,
 }
 
-#[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+   x86_desktop,
+   all(any(target_os = "macos", windows), target_arch = "aarch64")
+))]
 impl Observed {
    #[must_use]
    pub const fn addr(&self) -> usize {

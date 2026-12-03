@@ -15,6 +15,7 @@ use std::{
    time::Duration,
 };
 
+#[cfg(target_arch = "x86_64")] use super::objc_msgSend_stret;
 use super::{
    Id,
    Sel,
@@ -44,7 +45,22 @@ struct Rect {
    height: f64,
 }
 
+#[cfg(target_arch = "aarch64")]
 msg_send!(send_rect() -> Rect);
+
+/// x86-64 returns a struct over 16 bytes through a hidden first argument,
+/// which `objc_msgSend` would read as the receiver.
+#[cfg(target_arch = "x86_64")]
+unsafe fn send_rect(object: Id, selector: Sel) -> Rect {
+   // SAFETY: the caller passes a receiver whose `selector` returns an
+   // `NSRect`, and `objc_msgSend_stret` expects the result slot first.
+   unsafe {
+      let send: unsafe extern "C" fn(Id, Sel) -> Rect =
+         std::mem::transmute(objc_msgSend_stret as unsafe extern "C" fn());
+      send(object, selector)
+   }
+}
+
 msg_send!(send_double() -> f64);
 msg_send!(send_flag() -> bool);
 msg_send!(send_post(event: Id, at_start: bool) -> ());

@@ -22,6 +22,7 @@ use phoenix_sigs::{
 use crate::{
    Bundled,
    Error,
+   icon_aliases,
    zip::{
       self,
       Entry,
@@ -59,16 +60,21 @@ enum Target {
    Framework,
    Bundle,
    Executable,
+   /// Absent from builds that predate it, so not required.
+   Aliases,
 }
 
 impl Target {
-   const ALL: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
+   const REQUIRED: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
 
    fn of(name: &str) -> Option<Self> {
       match name {
          JS_BUNDLE => Some(Self::Bundle),
          EXECUTABLE => Some(Self::Executable),
          _ if name.contains("/Frameworks/") && name.ends_with(FRAMEWORK) => Some(Self::Framework),
+         _ if name.contains("/Frameworks/") && name.ends_with(icon_aliases::IOS_PATH) => {
+            Some(Self::Aliases)
+         },
          _ => None,
       }
    }
@@ -78,6 +84,7 @@ impl Target {
          Self::Framework => FRAMEWORK,
          Self::Bundle => JS_BUNDLE,
          Self::Executable => EXECUTABLE,
+         Self::Aliases => icon_aliases::IOS_PATH,
       }
    }
 }
@@ -96,7 +103,7 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
 ) -> Result<(), Error> {
    let records = zip::read_from(ipa)?;
    let added = [LOADER, PLUGIN_BUNDLE].map(|name| format!("{FRAMEWORKS}{name}"));
-   for target in Target::ALL {
+   for target in Target::REQUIRED {
       if !records
          .iter()
          .any(|record| Target::of(&record.name) == Some(target))
@@ -107,6 +114,16 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
          )));
       }
    }
+
+   let shared = records
+      .iter()
+      .find(|record| {
+         record.name.contains("/Frameworks/") && record.name.ends_with(icon_aliases::IOS_SHARED)
+      })
+      .map(|record| record.contents(ipa))
+      .transpose()?
+      .unwrap_or_default();
+   let shared = String::from_utf8_lossy(&shared);
 
    let mut writer = Writer::default();
    for record in records
@@ -130,6 +147,13 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
          Target::Framework => patch_framework(&record.name, &mut data)?,
          Target::Bundle => offer_switch(&mut data),
          Target::Executable => load_weak(&record.name, &mut data, LOADER_PATH)?,
+         Target::Aliases => {
+            if let Some(restored) =
+               icon_aliases::restore(&data, icon_aliases::Format::Ios { shared: &shared })
+            {
+               data = restored;
+            }
+         },
       }
       stored(
          &mut writer,

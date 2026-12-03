@@ -7,7 +7,10 @@ use phoenix_hook::{
       self,
       Insn,
    },
-   image::Image,
+   image::{
+      Format,
+      Image,
+   },
 };
 
 /// The instruction set of an image's code.
@@ -262,6 +265,25 @@ impl Op {
          _ => None,
       }
    }
+
+   /// This op with accesses through `from` made through `to` instead, `by`
+   /// bytes further on.
+   #[cfg(desktop_locators)]
+   const fn rebased(mut self, from: Reg, to: Reg, by: isize) -> Self {
+      if let Self::Offset { base, offset, .. }
+      | Self::Load { base, offset, .. }
+      | Self::LoadIndexed { base, offset, .. }
+      | Self::Store { base, offset, .. }
+      | Self::CmpMem { base, offset, .. }
+      | Self::TestMem { base, offset, .. }
+      | Self::Atomic { base, offset } = &mut self
+         && *base == from
+      {
+         *base = to;
+         *offset += by;
+      }
+      self
+   }
 }
 
 /// What a store writes.
@@ -339,6 +361,17 @@ pub(crate) fn decode_into(
             start,
             steps,
          );
+         // PE calls reach many callees through a linker thunk, so steps name
+         // the thunk's target.
+         if image.format == Format::Pe {
+            for step in steps.iter_mut() {
+               if let Op::Call(target) | Op::Jump(target) = &mut step.op
+                  && let Some(behind) = arm64::thunk_target(image, *target)
+               {
+                  *target = behind;
+               }
+            }
+         }
       },
       Isa::Thumb2 => crate::index::thumb::decode(image, code, start, steps),
    }
@@ -375,6 +408,7 @@ fn x86(
    };
 
    const SP: Reg = 4;
+   const RBP: Reg = 5;
 
    let gpr = |register: Register| -> Option<Reg> {
       let full = register.full_register();
@@ -392,6 +426,11 @@ fn x86(
    // The frame size a Win64 prologue over a page loads for `__chkstk`, `mov
    // eax, size; call __chkstk; sub rsp, rax`.
    let mut probe = None;
+   // macOS keeps `push rbp; mov rbp, rsp` frames and addresses locals off
+   // `rbp`, which Linux and Windows address off `rsp`. While the frame holds,
+   // `(rbp - rsp, rbp - rsp once the prologue ends)` turns each `rbp` access
+   // into the `rsp` one the other builds lower to.
+   let mut frame = None::<(isize, Option<isize>)>;
    while steps.len() < limit && decoder.can_decode() {
       decoder.decode_out(&mut instruction);
       if instruction.is_invalid() {
@@ -671,6 +710,45 @@ fn x86(
             OpKind::Immediate8to64 | OpKind::Immediate32to64
          ))
       .then(|| instruction.immediate(0));
+      let opens = op == (Op::Move { dst: RBP, src: SP })
+         && steps.len() == 1
+         && image.read(steps[0].at, 1) == Some(&[0x55][..]);
+      let lowered = op;
+      let op = frame.map_or(op, |(depth, _)| op.rebased(RBP, SP, depth));
+      frame = match (opens, frame) {
+         (true, _) => Some((0, None)),
+         (false, None) => None,
+         (false, Some((depth, body))) => {
+            // A frame over a page probes it between two `sub rsp`s.
+            let body = match (instruction.mnemonic(), writeback) {
+               (Mnemonic::Sub, Some((SP, by))) => Some(depth - by),
+               (Mnemonic::Push, _) => body,
+               _ => body.or(Some(depth)),
+            };
+            let depth = match (writeback, lowered) {
+               (Some((SP, by)), _) => Some(depth - by),
+               (
+                  _,
+                  Op::Offset {
+                     reg: SP,
+                     base: RBP,
+                     offset,
+                  },
+               ) => Some(-offset),
+               (_, Op::Move { dst: SP, src: RBP }) => Some(0),
+               _ if instruction.op0_kind() == OpKind::Register
+                  && instruction.op0_register() == Register::RSP =>
+               {
+                  None
+               },
+               _ => Some(depth),
+            };
+            match (op, depth) {
+               (Op::Ret | Op::Jump(_), Some(depth)) => Some((body.unwrap_or(depth), body)),
+               (_, depth) => depth.map(|depth| (depth, body)),
+            }
+         },
+      };
       steps.push(Step {
          at,
          len: instruction.len() as u8,
@@ -830,10 +908,24 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
                offset: 0,
             }
          },
+         // Windows' frames over a page: `mov x15, size / 16; bl __chkstk;
+         // sub sp, sp, x15, uxtx #4`.
+         Insn::Other(0xCB2F_73FF) if held[15].is_some() => {
+            writeback = held[15]
+               .and_then(|units| isize::try_from(units).ok())
+               .and_then(|units| units.checked_mul(-16))
+               .map(|by| (31, by));
+            Op::Other
+         },
          Insn::Other(word) => {
             let (op, moved) = arm64_other(word);
             writeback = moved;
             op
+         },
+         Insn::LoadReg { .. } => {
+            words
+               .get(index)
+               .map_or(Op::Other, |&word| arm64_other(u32::from_le_bytes(word)).0)
          },
          _ => Op::Other,
       };
@@ -929,7 +1021,7 @@ fn arm64_other(word: u32) -> (Op, Option<(Reg, isize)>) {
       let imm = signed((word >> 15) & 0x7F, 7) * (4 << opc);
       return (Op::Other, Some((rn, imm)));
    }
-   if word & 0x3A00_0000 == 0x2800_0000
+   if word & 0x3E00_0000 == 0x2800_0000
       && matches!(mode, 1..=3)
       && (opc == 0 || opc == 2 || (opc == 1 && load))
    {

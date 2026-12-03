@@ -117,7 +117,10 @@ pub fn region(child: RawAnyElement, page: u64, key: u64) -> RawAnyElement {
    // Discord's own constructor takes, on the UI thread that owns them;
    // `region_new` moves the scope in and `region_into_any` the region out.
    unsafe {
-      scope_base.cast::<RawAnyElement>().write_unaligned(child);
+      scope_base
+         .add(found.scope.child)
+         .cast::<RawAnyElement>()
+         .write_unaligned(child);
       scope_base
          .add(found.scope.handle)
          .cast::<[usize; 2]>()

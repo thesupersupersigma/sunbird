@@ -10,6 +10,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Op,
       Step,
       Value,
@@ -18,6 +19,7 @@ use crate::{
          Val,
       },
    },
+   locate::x86_frame,
 };
 
 /// 14 days in milliseconds, added to the build stamp for the expiry instant.
@@ -76,8 +78,14 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
    crate::one("build expiry state", &found)
 }
 
-/// A one-byte load of the channel, then a compare on it.
+/// A one-byte load of the channel, then a compare on it, or a compare of
+/// the channel in place.
 fn opens(head: &[Step]) -> bool {
+   if head.iter().any(
+      |step| matches!(step.op, Op::CmpMem { offset, size: 1, .. } if CHANNEL.contains(&offset)),
+   ) {
+      return true;
+   }
    let Some(load) = head.iter().position(|step| {
       matches!(step.op, Op::Load { offset, size: 1, .. } if CHANNEL.contains(&offset))
    }) else {
@@ -129,8 +137,25 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
    });
    let zero = ix.isa.zero();
    // Linux x86-64 0.1.0.2334 returns the state in registers: zeroing the
-   // return register and returning is the tail.
+   // return register and returning is the tail. macOS x86-64 keeps frame
+   // pointers, so its tail pops rbp and goes after the entry's frame setup.
+   let frame = match ix.isa {
+      Isa::X86_64 { .. } => x86_frame(ix, &steps),
+      _ => 0,
+   };
    let in_register = || {
+      if frame > 0 {
+         let site = steps[frame - 1].at + usize::from(steps[frame - 1].len);
+         return steps.windows(3).find_map(|three| {
+            (three[0].op == (Op::Imm { reg: 0, value: 0 })
+               && ix.image.read(three[1].at, 1) == Some(&[0x5D][..])
+               && three[2].op == Op::Ret)
+               .then(|| {
+                  let len = three.iter().map(|step| usize::from(step.len)).sum();
+                  (Some(site), three[0].at, len)
+               })
+         });
+      }
       steps.windows(2).find_map(|pair| {
          matches!((pair[0].op, pair[1].op), (Op::Imm { reg: 0, value: 0 }, Op::Ret))
             .then(|| (None, pair[0].at, usize::from(pair[0].len) + usize::from(pair[1].len)))

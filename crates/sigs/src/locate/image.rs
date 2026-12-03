@@ -60,7 +60,7 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
    // `into_any_element` copies the element into its frame and hands the copy
    // on, where a style setter copies it straight into its result.
    let copies_element = |callee: usize| {
-      let head = ix.func(callee).ok()?.head(12);
+      let head = ix.func(callee).ok()?.head(16);
       let mut size = None;
       let mut handed_on = false;
       flow::walk(isa, &head, |_, step, regs| {

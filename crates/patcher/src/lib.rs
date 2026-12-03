@@ -50,10 +50,13 @@ use phoenix_sigs::{
    },
 };
 
-use crate::zip::{
-   Entry,
-   Method,
-   Record,
+use crate::{
+   icon_aliases::Format,
+   zip::{
+      Entry,
+      Method,
+      Record,
+   },
 };
 
 const FONT_RESOLVER: &str = "assets/sunbird/font-resolver-v1.json";
@@ -466,7 +469,7 @@ fn patch_split<'a>(
          replaced[index] = Some(Some(data));
       } else if prepared.bundle.is_some()
          && name == icon_aliases::PATH
-         && let Some(data) = icon_aliases::restore(&record.entry(apk).data()?)
+         && let Some(data) = icon_aliases::restore(&record.entry(apk).data()?, Format::Android)
       {
          log("resources: restored missing plugin icon aliases");
          replaced[index] = Some(Some(data));
@@ -560,7 +563,7 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
          entries.push(Entry::stored(record.name, &loader.bytes[..])?);
          swapped = true;
       } else if record.name == icon_aliases::PATH
-         && let Some(data) = icon_aliases::restore(&entry.data()?)
+         && let Some(data) = icon_aliases::restore(&entry.data()?, Format::Android)
       {
          entries.push(Entry::stored(record.name, data)?);
       } else {

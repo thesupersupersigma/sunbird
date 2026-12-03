@@ -32,7 +32,6 @@ use std::{
       BTreeMap,
       BTreeSet,
    },
-   fmt::Write,
    panic::{
       self,
       AssertUnwindSafe,
@@ -321,8 +320,12 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
       .wasm_component_model_async(true)
       .concurrency_support(true)
       .epoch_interruption(true)
-      .max_wasm_stack(256 << 10)
-      .memory_reservation(128 << 20);
+      .max_wasm_stack(256 << 10);
+   // At 128 MiB per plugin, armv7's 4 GiB address space failed the mmap
+   // after 12 plugins, so 32-bit keeps wasmtime's 10 MiB default.
+   if cfg!(target_pointer_width = "64") {
+      config.memory_reservation(128 << 20);
+   }
    // iOS forbids writable executable pages, so it runs Pulley bytecode
    // there, without the signal handlers native code traps through.
    let pulley = if cfg!(target_pointer_width = "32") {
@@ -453,14 +456,7 @@ impl Host {
 
    /// Where the code compiled from `bytes` is cached.
    fn cache_path(&self, bytes: &[u8]) -> PathBuf {
-      let mut file = sha2::Sha256::digest(bytes)
-         .iter()
-         .fold(String::new(), |mut file, byte| {
-            let _ = write!(file, "{byte:02x}");
-            file
-         });
-      file.push_str(".cwasm");
-      self.cache.join(file)
+      self.cache.join(format!("{}.cwasm", crate::hex(&sha2::Sha256::digest(bytes))))
    }
 
    /// The code cached at `cached`. One that exists and won't load is logged,

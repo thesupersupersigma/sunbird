@@ -14,6 +14,7 @@ use crate::{
       Value,
       flow,
    },
+   locate::x86_frame,
    one,
 };
 
@@ -326,7 +327,17 @@ fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
    let Ok(func) = ix.func(target) else {
       return target;
    };
-   match func.head(1).first().map(|step| step.op) {
+   // macOS thunks open `push rbp; mov rbp, rsp; pop rbp` before the jump.
+   let head = func.head(4);
+   let jump = match x86_frame(ix, &head) {
+      0 => head.first(),
+      frame => {
+         head
+            .get(frame + 1)
+            .filter(|_| ix.image.read(head[frame].at, 1) == Some(&[0x5D][..]))
+      },
+   };
+   match jump.map(|step| step.op) {
       Some(Op::Jump(tail)) if !(func.start..func.end).contains(&tail) => tail,
       _ => target,
    }

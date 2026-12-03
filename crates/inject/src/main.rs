@@ -73,6 +73,17 @@ mod windows {
       thread_id:  u32,
    }
 
+   const LAUNCHER_ASSET: &str = if cfg!(target_arch = "aarch64") {
+      "sunbird-windows-aarch64.exe"
+   } else {
+      "sunbird-windows-x86_64.exe"
+   };
+   const LOADER_ASSET: &str = if cfg!(target_arch = "aarch64") {
+      "phoenix-windows-aarch64.dll"
+   } else {
+      "phoenix-windows-x86_64.dll"
+   };
+
    const CREATE_SUSPENDED: u32 = 0x4;
    const MEM_COMMIT_RESERVE: u32 = 0x3000;
    const PAGE_READWRITE: u32 = 0x4;
@@ -627,7 +638,7 @@ mod windows {
          // launcher.
          if auto
             && !self_updated
-            && let Some(expected) = listed_crc(&manifest, "sunbird-windows-x86_64.exe")
+            && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
             && self_update(&site, &launcher, expected).unwrap_or(false)
          {
             return Ok(false);
@@ -654,7 +665,7 @@ mod windows {
          return Ok(false);
       }
       let fresh = launcher.with_file_name(format!("sunbird.exe.{}.new", std::process::id()));
-      let url = format!("{site}/plugins/sunbird-windows-x86_64.exe");
+      let url = format!("{site}/plugins/{LAUNCHER_ASSET}");
       let installed = crate::http::download(&url, &fresh, Duration::from_secs(60)).and_then(|()| {
          if !is_launcher(&fs::read(&fresh)?, expected) {
             misstep::bail!("the downloaded sunbird.exe is not the one version.json lists");
@@ -743,20 +754,19 @@ mod windows {
    /// one recorded beside it. A running Discord keeps the old DLL mapped,
    /// which Windows lets us rename but not overwrite.
    fn update(site: &str, manifest: &str, home: &Path, dll: &Path) -> misstep::Result<()> {
-      const ASSET: &str = "phoenix-windows-x86_64.dll";
       let version = loader_version(manifest).context("version.json has no loader")?;
       let stamp = home.join("version.txt");
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          return Ok(());
       }
-      let expected =
-         listed_crc(manifest, ASSET).context("version.json lists no CRC-32 for the loader")?;
+      let expected = listed_crc(manifest, LOADER_ASSET)
+         .context("version.json lists no CRC-32 for the loader")?;
       // Per process, so a second launch mid-download writes its own file.
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       // Discord waits on this download. With a DLL to fall back on, a slow one
       // gives up sooner; a first install has nothing else, so it keeps trying.
       let attempts = if dll.is_file() { 1 } else { 3 };
-      let url = format!("{site}/plugins/{ASSET}");
+      let url = format!("{site}/plugins/{LOADER_ASSET}");
       let mut downloaded = crate::http::download(&url, &fresh, Duration::from_secs(60));
       for _ in 1..attempts {
          if downloaded.is_ok() {

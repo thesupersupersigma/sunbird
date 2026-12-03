@@ -225,11 +225,16 @@ fn star_gate(steps: &[Step], sp: Reg, star: usize) -> Found<(Reg, usize, VideoSk
          return None;
       }
       // The video arm: `cmp wK, #1; b.eq none; b star`.
-      let rest = steps.get(at + 2..at + 6)?;
+      let rest = steps.get(at + 2..at + 8)?;
       let cmp = rest
          .iter()
          .position(|s| matches!(s.op, Op::Cmp { reg, value: 1 } if reg == kind))?;
-      let (video, Op::Jump(jump)) = (rest.get(cmp + 1)?, rest.get(cmp + 2)?.op) else {
+      let branch = rest[cmp + 1..]
+         .iter()
+         .position(|s| !matches!(s.op, Op::Load { .. } | Op::LoadPair { .. }))?
+         + cmp
+         + 1;
+      let (video, Op::Jump(jump)) = (rest.get(branch)?, rest.get(branch + 1)?.op) else {
          return None;
       };
       let (none, merge, skip) = match video.native {
@@ -243,21 +248,32 @@ fn star_gate(steps: &[Step], sp: Reg, star: usize) -> Found<(Reg, usize, VideoSk
       };
       // The image arm tests the animated byte just below the kind.
       let image = index_of(image)?;
-      let Op::Load {
-         reg: animated,
-         base,
-         offset: below,
-         size: 1,
-      } = steps[image].op
-      else {
-         return None;
-      };
-      let still = steps[image..].iter().take(10).find(
-         |s| matches!(s.native, Native::Arm64(Insn::BCond { cond: 1, target }) if target == none),
-      )?;
-      let tests = steps[image..index_of(still.at)?]
-         .iter()
-         .any(|s| matches!(s.op, Op::Cmp { reg, value: 1 } if reg == animated));
+      let (animated, base, below) = steps[image..].iter().take(2).find_map(|s| {
+         match s.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 1,
+            } => Some((reg, base, offset)),
+            _ => None,
+         }
+      })?;
+      let still = steps[image..].iter().take(10).find(|s| {
+         match s.native {
+            Native::Arm64(Insn::BCond { cond: 1, target }) => target == none,
+            Native::Arm64(Insn::Cbz {
+               rt,
+               nonzero: false,
+               target,
+            }) => rt == animated && target == none,
+            _ => false,
+         }
+      })?;
+      let tests = matches!(still.native, Native::Arm64(Insn::Cbz { .. }))
+         || steps[image..index_of(still.at)?]
+            .iter()
+            .any(|s| matches!(s.op, Op::Cmp { reg, value: 1 } if reg == animated));
       let merged = index_of(merge)?;
       (base == sp
          && (below + 8..=below + 9).contains(&offset)

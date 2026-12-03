@@ -257,6 +257,21 @@ impl<'img> Index<'img> {
       })
    }
 
+   /// Whether `addr` starts a statically linked `memcpy` or `memmove`, which
+   /// PE arm64 builds call directly where ELF and Mach-O go through an import.
+   /// Its first block compares `x0 - x1` with the length to catch overlap.
+   #[must_use]
+   pub fn is_block_copy(&self, addr: usize) -> bool {
+      self.func(addr).is_ok_and(|func| {
+         func.steps().iter().take(8).any(|step| {
+            matches!(
+               step.native,
+               op::Native::Arm64(Insn::Other(word)) if word & 0xFFFF_FFE0 == 0xCB01_0000
+            )
+         })
+      })
+   }
+
    /// The function starting at `start`.
    pub fn func(&self, start: usize) -> Found<Func<'_>> {
       self

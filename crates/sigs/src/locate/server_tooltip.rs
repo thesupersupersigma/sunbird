@@ -10,13 +10,8 @@ use crate::{
    one,
 };
 
-/// The tooltip's line for unread mentions.
-pub const MENTIONS: &[u8] = b"SERVER_TOOLTIP_NOTIFICATION_CONTEXT_MENTION";
-/// Its line for new activity.
-pub const ACTIVITY: &[u8] = b"SERVER_TOOLTIP_NOTIFICATION_CONTEXT_ACTIVITY";
-/// The fewest calls the tooltip's render makes. The only other caller of the
-/// line, which refreshes the line the tooltip keeps, makes a handful.
-const RENDER_CALLS: usize = 20;
+/// A line the render itself loads, for a pending request to join the server.
+const JOIN_PENDING: &[u8] = b"GUILD_JOIN_REQUEST_STATUS_TOOLTIP_PENDING";
 
 /// What draws a server's tooltip.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -29,76 +24,48 @@ pub struct Tooltip {
    pub guild:  isize,
 }
 
-/// `fn(out, cx, guild_id: u64) -> out`, the line under a server's name in its
-/// tooltip.
-///
-/// The line tells of unread mentions or new activity, or where the user's
-/// request to join the server stands. The function loads both first kinds'
-/// keys.
-pub fn context(ix: &Index<'_>) -> Found<usize> {
-   let mentions = loader(ix, MENTIONS)?;
-   let activity = loader(ix, ACTIVITY)?;
-   if mentions != activity {
-      return Err(format!(
-         "the tooltip lines load from {mentions:#x} and {activity:#x}"
-      ));
-   }
-   Ok(mentions)
-}
-
-/// The tooltip's render: the only caller of [`context`] making at least
-/// [`RENDER_CALLS`] calls, which hands it the server's id from a field of its
-/// `self`.
+/// The tooltip's render, the one function loading [`JOIN_PENDING`], and the
+/// server id, the one field of `self` it passes to a call.
 pub fn tooltip(ix: &Index<'_>) -> Found<Tooltip> {
-   let line = context(ix)?;
-   let renders = ix
-      .func(line)?
-      .callers()
-      .into_iter()
-      .filter(|func| func.calls().len() >= RENDER_CALLS)
-      .collect::<Vec<_>>();
-   let render = one("the tooltip render", &renders)?;
-   // Only the tooltip calls it, so the hook never reads the id from a `self`
-   // of another shape.
+   let render = ix.func(loader(ix, JOIN_PENDING)?)?;
    render.callers().one("the tooltip render's caller")?;
-   let sites = render
-      .calls_at()
-      .into_iter()
-      .filter(|&(_, target)| target == line)
-      .map(|(site, _)| site)
-      .collect::<Vec<_>>();
-   let site = one("the tooltip render's call to its line", &sites)?;
    let this = ix.isa.slot_arg(0).ok_or("no register for self")?;
-   let guild_arg = ix.isa.slot_arg(1).ok_or("no register for the server id")?;
-   // arm64 builds open the render with outlined stubs saving registers,
-   // which are no calls that clobber `self`. Stub steps keep their own
-   // addresses, so the steps end at the call rather than at its address.
    let steps = render.flat_steps();
-   let call = steps
-      .iter()
-      .position(|step| step.at == site && step.op == Op::Call(line))
-      .ok_or("the tooltip render's call to its line is not in its steps")?;
-   // The last load into the id's register before the call, from `self`. A
-   // call or another write in between drops it.
-   let mut guild = None;
-   flow::follow(ix.isa, &steps[..call], this, |step, holds| {
-      match step.op {
-         Op::Load {
-            reg,
-            base,
-            offset,
-            size: 8,
-         } if reg == guild_arg => guild = holds(base).then_some(offset),
-         _ if flow::calls(step) || step.writes & 1 << guild_arg != 0 => guild = None,
-         _ => {},
+   let (mut seen, mut loads) = (0, Vec::new());
+   // Stub steps keep their own addresses, so steps are counted, not compared.
+   flow::follow(ix.isa, &steps, this, |step, holds| {
+      seen += 1;
+      if let Op::Load {
+         reg,
+         base,
+         offset: offset @ 1..,
+         size: 8,
+      } = step.op
+         && holds(base)
+      {
+         loads.push((seen, reg, offset));
       }
    });
-   let guild = guild.ok_or_else(|| {
-      format!(
-         "{:#x} hands the tooltip line no server id from self",
+   let mut passed = loads
+      .into_iter()
+      .filter(|&(after, id, _)| {
+         let mut reaches = false;
+         flow::follow(ix.isa, &steps[after..], id, |step, holds| {
+            reaches |=
+               flow::calls(step) && (1..4).any(|index| ix.isa.arg(index).is_some_and(holds));
+         });
+         reaches
+      })
+      .map(|(.., offset)| offset)
+      .collect::<Vec<_>>();
+   passed.sort_unstable();
+   passed.dedup();
+   let [guild] = passed[..] else {
+      return Err(format!(
+         "{:#x} passes fields {passed:#x?} of self to calls",
          render.start
-      )
-   })?;
+      ));
+   };
    crate::locate::entry_hookable(ix, render.start)?;
    Ok(Tooltip {
       render: render.start,

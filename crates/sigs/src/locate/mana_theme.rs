@@ -134,17 +134,28 @@ fn locate_global<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    one("App::global::<ManaTheme>", &candidates)
 }
 
+/// Where `App::global::<ManaTheme>` reads `TypeId::of::<ManaTheme>()` from.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum TypeIdAt {
+   Data(usize),
+   /// macOS x86-64 moves each half in as a 64-bit immediate.
+   Imm(u64),
+}
+
 /// Collects all distinct non-code data addresses loaded near the start of
-/// `App::global::<ManaTheme>` as candidate `TypeId::of::<ManaTheme>()` slots.
-fn candidate_type_ids(ix: &Index<'_>, global: Func<'_>) -> Vec<usize> {
+/// `App::global::<ManaTheme>`, and the 64-bit immediates it moves, as
+/// candidate `TypeId::of::<ManaTheme>()` slots.
+fn candidate_type_ids(ix: &Index<'_>, global: Func<'_>) -> Vec<TypeIdAt> {
    const HEAD: usize = 32;
 
    let steps = global.steps();
    let head = &steps[..steps.len().min(HEAD)];
    let mut ids = Vec::new();
+   let mut halves = Vec::new();
    let mut pending_addr: Option<(u8, usize)> = None;
    for step in head {
       match step.op {
+         Op::Imm { value, .. } if value > u64::from(u32::MAX) => halves.push(TypeIdAt::Imm(value)),
          Op::Global {
             target,
             store: false,
@@ -174,6 +185,11 @@ fn candidate_type_ids(ix: &Index<'_>, global: Func<'_>) -> Vec<usize> {
    if let Some((_, target)) = pending_addr {
       ids.push(target);
    }
+   let mut ids = ids
+      .into_iter()
+      .map(TypeIdAt::Data)
+      .chain(halves)
+      .collect::<Vec<_>>();
    ids.sort_unstable();
    ids.dedup();
    ids
@@ -262,10 +278,29 @@ fn allocates_and_captures_arg1(ix: &Index<'_>, steps: &[crate::index::Step], siz
 /// candidate `TypeId`, verifying that it allocates `size_of::<ManaTheme>()`
 /// bytes (`align == 8`), copies `size` bytes from arg 1 into the allocation,
 /// notifies global observers (tag 3), and stores the `dyn Any` vtable.
-fn locate_set_global(ix: &Index<'_>, type_ids: &[usize]) -> Found<(usize, usize, usize)> {
+fn locate_set_global(ix: &Index<'_>, type_ids: &[TypeIdAt]) -> Found<(usize, usize, usize)> {
    let mut found = Vec::new();
    for &type_id in type_ids {
-      for func in ix.loaders(type_id..type_id + 1) {
+      let users = match type_id {
+         TypeIdAt::Data(slot) => ix.loaders(slot..slot + 1).into_iter().collect::<Vec<_>>(),
+         TypeIdAt::Imm(half) => {
+            let mut users = ix
+               .image
+               .find_bytes(&half.to_le_bytes())
+               .into_iter()
+               .filter_map(|hit| ix.function(hit))
+               .filter(|func| {
+                  func
+                     .steps()
+                     .iter()
+                     .any(|step| matches!(step.op, Op::Imm { value, .. } if value == half))
+               })
+               .collect::<Vec<_>>();
+            users.dedup_by_key(|func| func.start);
+            users
+         },
+      };
+      for func in users {
          let steps = func.steps();
          let notifies = steps.iter().any(|step| {
             matches!(
@@ -946,7 +981,9 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
             return false;
          };
          if ix.isa == Isa::Aarch64 {
-            return size == QUAD_SIZE && find_arm64_quads_offset(ix, func) == Some(quads);
+            return size == QUAD_SIZE
+               && (dx_quad_upload(ix, &func, quads)
+                  || find_arm64_quads_offset(ix, func) == Some(quads));
          }
          ix.image
             .read(func.start, func.end - func.start)
@@ -1339,6 +1376,42 @@ fn quads_end_offset(func: Func<'_>) -> Option<usize> {
          .then(|| usize::try_from(offset).ok()?.checked_sub(8))
          .flatten()
    })
+}
+
+/// Whether `func` is the DirectX renderer's quad upload on Windows arm64: it
+/// tests the quads' length, `ldr len, [scene, #quads + 0x10]`, takes their
+/// `Vec`'s address, `add vec, scene, #quads`, nearby, and sizes the buffer
+/// with `mov w, #160`, `size_of::<Quad>()`.
+fn dx_quad_upload(ix: &Index<'_>, func: &Func<'_>, quads: usize) -> bool {
+   const NEAR: usize = 8;
+   const QUAD: u32 = 160;
+   if ix.image.format != Format::Pe {
+      return false;
+   }
+   let Some(bytes) = ix.image.read(func.start, func.end - func.start) else {
+      return false;
+   };
+   let words = bytes
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|&chunk| u32::from_le_bytes(chunk))
+      .collect::<Vec<_>>();
+   let imm12 = |word: u32| ((word >> 10) & 0xFFF) as usize;
+   let base = |word: u32| (word >> 5) & 0x1F;
+   let sized = words
+      .iter()
+      .any(|&word| word & 0x7FFF_FFE0 == (0x5280_0000 | QUAD << 5));
+   sized
+      && words.iter().enumerate().any(|(at, &len)| {
+         len & 0xFFC0_0000 == 0xF940_0000
+            && imm12(len) * 8 == quads + 0x10
+            && words[at.saturating_sub(NEAR)..(at + NEAR).min(words.len())]
+               .iter()
+               .any(|&add| {
+                  add & 0xFFC0_0000 == 0x9100_0000 && base(add) == base(len) && imm12(add) == quads
+               })
+      })
 }
 
 /// Decodes `Scene::quads` from `upload_scene_buffers` (or inlined `draw_scene`)

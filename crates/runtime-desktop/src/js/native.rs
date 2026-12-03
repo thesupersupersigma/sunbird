@@ -309,7 +309,7 @@ pub fn object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
 
 /// `phoenix.native.hook`, on `phoenix_hook`'s `observe` stubs, which save the
 /// argument registers.
-#[cfg(any(x86_desktop, target_os = "macos"))]
+#[cfg(any(x86_desktop, target_os = "macos", all(windows, target_arch = "aarch64")))]
 mod observe {
    use std::{
       cell::Cell,
@@ -328,7 +328,7 @@ mod observe {
       },
    };
 
-   #[cfg(target_os = "macos")]
+   #[cfg(target_arch = "aarch64")]
    use phoenix_hook::arm64::{
       Regs,
       observe,
@@ -337,7 +337,7 @@ mod observe {
       Observed,
       image::Image,
    };
-   #[cfg(any(windows, target_os = "linux"))]
+   #[cfg(x86_desktop)]
    use phoenix_hook::x86::{
       Regs,
       observe,
@@ -495,7 +495,7 @@ mod observe {
 }
 
 /// `phoenix.native.hook` where `phoenix_hook` has no `observe` stub.
-#[cfg(not(any(x86_desktop, target_os = "macos")))]
+#[cfg(not(any(x86_desktop, target_os = "macos", all(windows, target_arch = "aarch64"))))]
 mod observe {
    use phoenix_hook::image::Image;
 

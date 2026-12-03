@@ -202,8 +202,10 @@ pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
    replace_launcher(home, &launcher, expected)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 const LAUNCHER: &str = "sunbird-windows-x86_64.exe";
+#[cfg(all(windows, target_arch = "aarch64"))]
+const LAUNCHER: &str = "sunbird-windows-aarch64.exe";
 #[cfg(target_os = "linux")]
 const LAUNCHER: &str = "sunbird-linux.sh";
 #[cfg(target_os = "macos")]
@@ -366,8 +368,10 @@ pub fn installs_loader() -> bool {
    *INSTALLS.get_or_init(|| loaded_path().is_ok_and(|path| path.with_file_name(STAMP).is_file()))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 const ASSET: &str = "phoenix-windows-x86_64.dll";
+#[cfg(all(windows, target_arch = "aarch64"))]
+const ASSET: &str = "phoenix-windows-aarch64.dll";
 #[cfg(windows)]
 const MAGIC: &[u8] = b"MZ";
 /// `crates/inject` keeps the installed loader's version here.
@@ -381,8 +385,10 @@ const ASSET: &str = "libphoenix-linux-aarch64.so";
 #[cfg(target_os = "linux")]
 const MAGIC: &[u8] = b"\x7fELF";
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const ASSET: &str = "libphoenix-macos-arm64.dylib";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const ASSET: &str = "libphoenix-macos-x86_64.dylib";
 /// A 64-bit Mach-O.
 #[cfg(target_os = "macos")]
 const MAGIC: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE];

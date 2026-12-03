@@ -45,7 +45,7 @@ jobs:
             echo "version=$alpha" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.latest.outputs.version != ''
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       # Users run the release's loader, so its locators and props.in decide.
       # The checkers come from this commit, which the release may predate: the
       # scripts, and the patcher whose host name list is this commit's (a
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: app
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.BOT_CLIENT_ID }}
           private-key: ${{ secrets.BOT_PRIVATE_KEY }}

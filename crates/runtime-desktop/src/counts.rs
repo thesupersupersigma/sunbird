@@ -29,6 +29,7 @@ use phoenix_sigs::{
    locate::counts::{
       self,
       FRIENDS_BADGE,
+      FriendRequests,
       MESSAGE_REQUESTS_BADGE,
       TALLIES,
    },
@@ -60,6 +61,8 @@ const BADGE_DETOURS: [BadgeFn; BADGES] = [badge::<0>, badge::<1>];
 static FRIEND_REQUESTS: OnceLock<CountFn> = OnceLock::new();
 static MESSAGE_REQUESTS: OnceLock<CountFn> = OnceLock::new();
 static HOME_COUNT: OnceLock<CountFn> = OnceLock::new();
+/// Whether the Home count counts the friend requests past their hook.
+static HOME_INLINES_FRIENDS: AtomicBool = AtomicBool::new(false);
 static TALLY: [OnceLock<TallyFn>; TALLIES] = [const { OnceLock::new() }; TALLIES];
 const TALLY_DETOURS: [TallyFn; TALLIES] = [tally::<0>, tally::<1>];
 
@@ -140,26 +143,38 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // SAFETY: the locator found the count with this signature on this build.
    let _ = MESSAGE_REQUESTS
       .set(unsafe { std::mem::transmute::<usize, CountFn>(found.message_requests) });
+   if let Ok(home) = &home {
+      HOME_INLINES_FRIENDS.store(
+         home.friend_requests == FriendRequests::Inlined,
+         Ordering::Release,
+      );
+   }
    // SAFETY: as above, for the count's ABI.
    if let Some(original) = unsafe {
       attach::<CountFn>(
          image,
-         home,
+         home.map(|home| home.func),
          home_count as *const () as usize,
          Returns::Registers,
       )
    } {
       let _ = HOME_COUNT.set(original);
    }
+   // A badge calling the friend requests count already gets the hooked count.
+   let calls_friends = home_state
+      .as_ref()
+      .is_ok_and(|home| home.friend_requests == FriendRequests::Called);
    // SAFETY: as above, for the Home badge's ABI.
-   if let Some(original) = unsafe {
-      attach::<home_badge::Original>(
-         image,
-         home_state,
-         home_badge::detour_addr(),
-         Returns::Registers,
-      )
-   } {
+   if !calls_friends
+      && let Some(original) = unsafe {
+         attach::<home_badge::Original>(
+            image,
+            home_state.map(|home| home.func),
+            home_badge::detour_addr(),
+            Returns::Registers,
+         )
+      }
+   {
       home_badge::set(original);
    }
    let tallies = match tallies {
@@ -255,7 +270,11 @@ extern "C" fn friend_requests(store: *const u8) -> u32 {
 extern "C" fn home_count(store: *const u8) -> u32 {
    // SAFETY: the trampoline runs the original with Phoenix's argument.
    let count = unsafe { (*HOME_COUNT.wait())(store) };
-   let count = without_friend_requests(store, count);
+   let count = if HOME_INLINES_FRIENDS.load(Ordering::Acquire) {
+      without_friend_requests(store, count)
+   } else {
+      count
+   };
    without_message_requests(store, count)
 }
 
@@ -307,7 +326,7 @@ fn badge_without_friend_requests(store: *const u8, state: u32, count: u32) -> (u
 
 /// The Home badge, `(state, count) f(&Store, _)`, which returns its pair in
 /// the first two return registers.
-#[cfg(not(windows))]
+#[cfg(not(all(windows, target_arch = "x86_64")))]
 mod home_badge {
    use std::sync::OnceLock;
 
@@ -349,7 +368,7 @@ mod home_badge {
 
 /// The Home badge on Win64, which returns `(state, count)` in `eax` and `edx`.
 /// Win64 returns a 16-byte pair through a slot, so a shim takes `edx`.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod home_badge {
    use std::sync::atomic::{
       AtomicUsize,

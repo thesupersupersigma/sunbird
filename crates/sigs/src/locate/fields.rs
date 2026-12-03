@@ -7,7 +7,10 @@ use std::collections::{
 };
 
 use iced_x86::Mnemonic;
-use phoenix_hook::arm64::Insn;
+use phoenix_hook::{
+   arm64::Insn,
+   image::Format,
+};
 
 use crate::{
    Found,
@@ -206,7 +209,8 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
 /// `inner(out, multiline, a, b)`, that inner function, and the three
 /// `Option<SharedString>` slots it (or a callee holding its tail) last clears.
 fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
-   const THUNK: usize = 8;
+   // macOS opens with `push rbp; mov rbp, rsp; push rbx; push rax`.
+   const THUNK: usize = 10;
    let isa = ix.isa;
    let (Some(flag), Some(a), Some(b), Some(from_a), Some(from_b)) = (
       isa.arg(1),
@@ -339,8 +343,13 @@ fn none_stores(ix: &Index<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
 fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew> {
    const HEAD: usize = 24;
    // x86 builders run to 0x211 bytes before their first `ret`, arm64 ones are
-   // measured whole.
-   let most = if ix.isa == Isa::Aarch64 { 0x160 } else { 0x260 };
+   // measured whole. Windows arm64 ones run 0x1a0 bytes, addressing their
+   // locals through a copy of `sp`.
+   let most = match ix.isa {
+      Isa::Aarch64 if ix.image.format == Format::Pe => 0x200,
+      Isa::Aarch64 => 0x160,
+      _ => 0x260,
+   };
    let (Some(app), Some(window), Some(third)) =
       (ix.isa.slot_arg(0), ix.isa.slot_arg(1), ix.isa.slot_arg(2))
    else {
@@ -576,7 +585,8 @@ fn entity_map_call(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
 /// that clears one `Option<SharedString>` and updates the `RichTextState`
 /// entity by type name, its length in the fourth argument. Its
 /// `Arc<str>::drop_slow` follows a count release (x86 `lock dec`, the arm64
-/// acquire fence after it), or ends the tail jumps of an outlined drop.
+/// acquire fence after it), or ends the tail jumps of an outlined drop,
+/// whose second hop can keep its fence in an outlined stub of its own.
 fn pick_set_value(
    ix: &Index<'_>,
    rich: &[Func<'_>],
@@ -592,9 +602,10 @@ fn pick_set_value(
          Native::Thumb(_) => false,
       }
    };
-   let tail = |func: usize| -> Option<(Vec<Step>, usize)> {
-      let func = ix.func(func).ok().filter(|func| func.size() <= 0x20)?;
-      let steps = func.steps();
+   let tail = |func: usize, flat: bool| -> Option<(Vec<Step>, usize)> {
+      let most = if flat { 0x40 } else { 0x20 };
+      let func = ix.func(func).ok().filter(|func| func.size() <= most)?;
+      let steps = if flat { func.flat_steps() } else { func.steps() };
       let target = steps.iter().find_map(|step| {
          match step.op {
             Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
@@ -604,7 +615,7 @@ fn pick_set_value(
       Some((steps, target))
    };
    let outlined_drop = |drop: usize| {
-      let (steps, target) = tail(tail(drop)?.1)?;
+      let (steps, target) = tail(tail(drop, false)?.1, true)?;
       steps.iter().any(releases).then_some(target)
    };
    let mut found = Vec::new();
@@ -749,9 +760,11 @@ fn placeholders(
 /// `*_PLACEHOLDER` key. A builder is a small function that drops the old value
 /// at `self + slot` and copies the `size`-byte element out (label, description
 /// and error builders look the same and take other keys). Its size runs to its
-/// first return or tail call, past which macOS keeps its landing pads.
+/// first return or tail call, past which macOS keeps its landing pads. Each
+/// `*_LABEL` key the builder takes counts against it, since some fields hand
+/// the description builder a placeholder key.
 fn placeholder_slot(ix: &Index<'_>, size: usize) -> Option<usize> {
-   const KEY: &[u8] = b"_PLACEHOLDER";
+   const KEYS: [(&[u8], isize); 2] = [(b"_PLACEHOLDER", 1), (b"_LABEL", -1)];
    // The translate call, then the builder taking its result.
    const CALLS: usize = 3;
    const BUILDER: usize = 0x100;
@@ -798,37 +811,41 @@ fn placeholder_slot(ix: &Index<'_>, size: usize) -> Option<usize> {
             .filter(|_| copies)
       })
    };
-   let mut votes = HashMap::<usize, usize>::new();
+   let mut votes = HashMap::<usize, isize>::new();
    let mut seen = HashSet::new();
-   for hit in ix.text(KEY) {
-      // The key is the closest loaded literal, as in `Index::literal`.
-      let loads = ix.loads_of(hit.saturating_sub(0x100)..hit + 1);
-      let Some(key) = loads.iter().map(|&(_, target)| target).max() else {
-         continue;
-      };
-      for &(site, _) in loads.iter().filter(|&&(_, target)| target == key) {
-         let Some(func) = ix.function(site) else {
+   for (text, vote) in KEYS {
+      for hit in ix.text(text) {
+         // The key is the closest loaded literal, as in `Index::literal`.
+         let loads = ix.loads_of(hit.saturating_sub(0x100)..hit + 1);
+         let Some(key) = loads.iter().map(|&(_, target)| target).max() else {
             continue;
          };
-         let steps = func.flat_steps();
-         let Some(at) = steps.iter().position(|step| step.at == site) else {
-            continue;
-         };
-         let found = steps[at..]
-            .iter()
-            .filter_map(|step| callee(step).map(|target| (step.at, target)))
-            .take(CALLS)
-            .find_map(|(call, target)| Some((call, builder_slot(target)?)));
-         if let Some((call, slot)) = found
-            && seen.insert(call)
-         {
-            *votes.entry(slot).or_default() += 1;
+         for &(site, _) in loads.iter().filter(|&&(_, target)| target == key) {
+            let Some(func) = ix.function(site) else {
+               continue;
+            };
+            let steps = func.flat_steps();
+            let Some(at) = steps.iter().position(|step| step.at == site) else {
+               continue;
+            };
+            let found = steps[at..]
+               .iter()
+               .filter_map(|step| callee(step).map(|target| (step.at, target)))
+               .take(CALLS)
+               .find_map(|(call, target)| Some((call, builder_slot(target)?)));
+            if let Some((call, slot)) = found
+               && seen.insert(call)
+            {
+               *votes.entry(slot).or_default() += vote;
+            }
          }
       }
    }
    clear_winner(
       "placeholder slot",
-      votes.into_iter().map(|(slot, count)| (count, slot)),
+      votes
+         .into_iter()
+         .filter_map(|(slot, count)| Some((usize::try_from(count).ok()?, slot))),
       2,
    )
    .ok()

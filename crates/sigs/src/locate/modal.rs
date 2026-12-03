@@ -48,7 +48,7 @@ const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
 pub struct Modal {
    pub overlay_render:      usize,
    /// How many arguments the overlay render takes, the window and its
-   /// context last: five, nine from build 2383.
+   /// context last: five, four from build 2383.
    pub overlay_args:        usize,
    pub vec_push_any:        usize,
    pub modal_new:           usize,
@@ -93,16 +93,24 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
    let modal_new = modal_new(ix)?;
    let (modal_into_any, size) = into_any(ix, MODAL_TYPE)?;
    let (button_into_any, _) = into_any(ix, BUTTON_TYPE)?;
+   // Crates that build their own copy of a modal's setters call it once or
+   // twice, where dialogs call the shared one hundreds of times.
+   let most_called = |what: &str, found: &[(usize, usize, usize)]| {
+      let counts = found
+         .iter()
+         .enumerate()
+         .map(|(at, &(func, ..))| (ix.call_sites(func).len(), at));
+      clear_winner(what, counts, 4).map(|at| found[at])
+   };
    let footers = pushers(ix, button_into_any, size);
-   let (modal_footer_button, vec_push_any, footer) = one("Modal::footer_button", &footers)?;
+   let (modal_footer_button, vec_push_any, footer) = most_called("Modal::footer_button", &footers)?;
    let children = pushers(ix, div_into_any, size)
       .into_iter()
       .filter(|&(func, push, vec)| {
          func != modal_footer_button && push == vec_push_any && vec != footer
       })
-      .map(|(func, _, vec)| (func, vec))
       .collect::<Vec<_>>();
-   let (modal_child_div, children) = one("Modal::child<Div>", &children)?;
+   let (modal_child_div, _, children) = most_called("Modal::child<Div>", &children)?;
    let setters = ix
       .func(modal_new)?
       .callers()
@@ -114,8 +122,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       .filter_map(|setter| ix.func(setter).ok())
       .filter(|func| func.size() <= 0x180 && copies(ix.isa, &func.flat_steps(), size))
       .collect::<Vec<_>>();
-   let overlay = overlay_render(ix)?;
-   let overlay_args = stack_arity(ix, &overlay).unwrap_or(*OVERLAY_ARGS.start());
+   let (overlay, overlay_args) = overlay_render(ix)?;
    if !OVERLAY_ARGS.contains(&overlay_args) {
       return Err(format!(
          "Workspace::render_overlays takes {overlay_args} arguments"
@@ -146,9 +153,12 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
 /// listener past recognizing, from the `on_mouse_down` most often called
 /// right after `Div::interactivity`.
 pub fn dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Dismiss> {
-   overlay_render(ix)
-      .and_then(|render| backdrop_dismiss(ix, &render, div))
+   let backdrop =
+      |outlined| overlay_draw(ix).and_then(|draw| backdrop_dismiss(ix, &draw, div, outlined));
+   backdrop(false)
       .or_else(|err| interactivity_dismiss(ix, div)?.ok_or(err))
+      // Newer arm64 builds outline the listener's button read into a stub.
+      .or_else(|err| backdrop(true).map_err(|_| err))
 }
 
 /// Votes by listener `Vec` over the `on_mouse_down` called right after each
@@ -158,12 +168,22 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
    const ARENA_PANIC: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
    const AFTER: usize = 5;
    let first = ix.isa.arg(0).ok_or("no argument registers")?;
-   let reads = |pair: &[Step]| {
-      matches!(pair[0].op, Op::Load { reg, base, offset, size: 8 }
+   // PE arm64 keeps a frame record here, restored between the load and `ret`.
+   let reads = |steps: &[Step]| {
+      matches!(steps[0].op, Op::Load { reg, base, offset, size: 8 }
          if reg == ix.isa.ret()
             && base == first
             && usize::try_from(offset) == Ok(div.interactivity))
-         && pair[1].op == Op::Ret
+         && steps[1..]
+            .iter()
+            .find(|step| {
+               !matches!(step.op, Op::LoadPair {
+                  regs: [29, 30],
+                  base: 31,
+                  ..
+               })
+            })
+            .is_some_and(|step| step.op == Op::Ret)
    };
    let accessors = ix
       .text(ARENA_PANIC)
@@ -171,7 +191,7 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
       .flat_map(|hit| ix.loaders(hit..hit + 1))
       .filter(|func| {
          let steps = func.steps();
-         steps.len() <= 24 && steps.windows(2).any(reads)
+         steps.len() <= 24 && (0..steps.len()).any(|at| reads(&steps[at..]))
       })
       .map(|func| func.start)
       .collect::<BTreeSet<_>>();
@@ -197,7 +217,7 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
          })
          .and_then(|callee| ix.func(callee).ok())
          .filter(|func| func.steps().len() <= 24)
-         .and_then(|func| on_mouse_down(ix, &func, div.interactivity_size))
+         .and_then(|func| on_mouse_down(ix, &func, div.interactivity_size, false))
       else {
          continue;
       };
@@ -235,15 +255,69 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
 
 /// How many arguments `Workspace::render_overlays` has taken, and the most its
 /// detour forwards.
-const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 5..=12;
+const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 4..=12;
 
-/// `Workspace::render_overlays`, the one loader of `nav-overlay-popout-layer`.
-fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+/// The overlay render that runs every frame, and how many arguments it takes.
+/// Before 2383 that is [`overlay_draw`], which drew every overlay. From 2383 a
+/// list render calls it per open overlay that is not a profile and returns the
+/// `Vec<AnyElement>`, and the main window reaches the list through a thunk that
+/// zeroes the scope argument, so the thunk takes one argument fewer.
+fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize)> {
+   const THUNK: usize = 0x40;
+   let draw = overlay_draw(ix)?;
+   let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
+   let dialogs = ix.text(b"overlay-dialog");
+   let lists = draw
+      .callers()
+      .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
+   if lists.is_empty() {
+      return Ok((draw, arity(&draw)));
+   }
+   let list = lists.one("overlay list render")?;
+   let thunk = list
+      .callers()
+      .filter(|caller| caller.size() <= THUNK)
+      .one("main window overlay render")?;
+   let args = stack_arity(ix, &list)
+      .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
+      .ok_or("overlay list render's arguments did not decode")?;
+   Ok((thunk, args))
+}
+
+/// How many arguments a register-only thunk takes, counting `sret`, when it
+/// slides its last ones up a register to make room for the scope: one past
+/// the highest argument register it fills from the one below, less the slot
+/// x86-64 spends on `sret` where arm64 passes it in `x8`.
+fn shifted_args(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
+   let index = |reg| (0..8).find(|&n| ix.isa.arg(n) == Some(reg));
+   let mut shifted = thunk
+      .steps()
+      .iter()
+      .take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_)))
+      .filter_map(|step| {
+         match step.op {
+            Op::Move { dst, src } => {
+               let (to, from) = (index(dst)?, index(src)?);
+               (to == from + 1).then_some(to)
+            },
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   shifted.sort_unstable();
+   let (&low, &high) = (shifted.first()?, shifted.last()?);
+   let sret = usize::from(ix.isa != Isa::Aarch64);
+   (shifted.len() == high - low + 1).then_some(high + 1 - sret)
+}
+
+/// The one loader of `nav-overlay-popout-layer`, which draws an overlay and its
+/// `backdrop`.
+fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    let text = one(
       "nav-overlay-popout-layer",
       &ix.text(b"nav-overlay-popout-layer"),
    )?;
-   ix.loaders(text..text + 1).one("Workspace::render_overlays")
+   ix.loaders(text..text + 1).one("overlay draw")
 }
 
 /// `Modal::new` shares `mana-modal` with the large `Modal::render`. ELF
@@ -565,7 +639,12 @@ fn scale(ix: &Index<'_>, modal_new: usize, size: usize) -> Found<usize> {
 
 /// Follows the `backdrop` element in `Workspace::render_overlays` a few small
 /// helpers deep (`when(..)`, `|div| ..`) to its `on_mouse_down`.
-fn backdrop_dismiss(ix: &Index<'_>, overlay: &Func<'_>, div: &DivLayout) -> Found<Dismiss> {
+fn backdrop_dismiss(
+   ix: &Index<'_>,
+   overlay: &Func<'_>,
+   div: &DivLayout,
+   outlined: bool,
+) -> Found<Dismiss> {
    const REACH: usize = 0x400;
    const LEVELS: usize = 3;
    let steps = overlay.steps();
@@ -598,7 +677,7 @@ fn backdrop_dismiss(ix: &Index<'_>, overlay: &Func<'_>, div: &DivLayout) -> Foun
          if func.size() > REACH || !seen.insert(callee) {
             continue;
          }
-         if let Some(found) = on_mouse_down(ix, &func, div.interactivity_size) {
+         if let Some(found) = on_mouse_down(ix, &func, div.interactivity_size, outlined) {
             return Ok(found);
          }
          next.extend(func.calls());
@@ -612,7 +691,12 @@ fn backdrop_dismiss(ix: &Index<'_>, overlay: &Func<'_>, div: &DivLayout) -> Foun
 /// `self` and pushing a vtable whose `call(self, event, phase, hitbox, ..)`
 /// skips all but the bubble phase, reads the button, and clears
 /// `propagate_event` when `Hitbox::is_hovered`.
-fn on_mouse_down(ix: &Index<'_>, func: &Func<'_>, interactivity_size: usize) -> Option<Dismiss> {
+fn on_mouse_down(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   interactivity_size: usize,
+   outlined: bool,
+) -> Option<Dismiss> {
    let isa = ix.isa;
    let [first, event, phase, hitbox] = [0, 1, 2, 3].map(|index| isa.arg(index));
    let (first, event, phase, hitbox) = (first?, event?, phase?, hitbox?);
@@ -645,7 +729,8 @@ fn on_mouse_down(ix: &Index<'_>, func: &Func<'_>, interactivity_size: usize) -> 
       return None;
    }
 
-   let wrapper = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?.steps();
+   let wrapper = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
+   let wrapper = if outlined { wrapper.flat_steps() } else { wrapper.steps() };
    let tests_phase = |step: &Step| {
       match step.native {
          Native::X86(Mnemonic::Test) => {

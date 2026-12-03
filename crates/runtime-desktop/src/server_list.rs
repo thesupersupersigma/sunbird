@@ -278,7 +278,7 @@ fn pill(button: &Button) -> Option<RawDiv> {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       s.solid_background(color_to_hsla(palette.bg_surface, None));
    });
-   #[cfg(windows)]
+   #[cfg(all(windows, x86_desktop))]
    gpui::hover_background(
       &mut pill,
       &format!("sunbird-server-list-button-{}", button.id),

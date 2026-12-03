@@ -1265,7 +1265,7 @@ pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
 
 /// Sets a fresh `Div`'s native hover background and gives GPUI a stable ID
 /// to store hover state against. Without the ID, pointer motion won't redraw it.
-#[cfg(windows)]
+#[cfg(all(windows, x86_desktop))]
 pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
    hover_style(div, id, |s| s.solid_background(color));
 }

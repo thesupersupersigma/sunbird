@@ -1,12 +1,9 @@
 //! x86-64 disassembly, and on Windows and Linux live entry hooks that report a
 //! call's argument registers, for the debug tools.
 
+#[cfg(any(x86_desktop, windows))] use std::ffi::c_void;
 use std::ops::Range;
-#[cfg(x86_desktop)]
-use std::{
-   ffi::c_void,
-   sync::atomic::AtomicPtr,
-};
+#[cfg(x86_desktop)] use std::sync::atomic::AtomicPtr;
 
 pub use iced_x86::Register;
 use iced_x86::{
@@ -913,7 +910,7 @@ pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
 }
 
 /// The registers at a hooked function's entry, as the stub saved them.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[repr(C)]
 pub struct Regs {
    pub r9:  u64,
@@ -924,7 +921,7 @@ pub struct Regs {
    pub ret: u64,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 impl Regs {
    /// The first four integer arguments, `rcx`, `rdx`, `r8` and `r9`.
    #[must_use]
@@ -935,7 +932,7 @@ impl Regs {
 
 /// The registers at a hooked function's entry, as the stub saved them. `rax`
 /// carries the vector register count into variadic functions.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 #[repr(C)]
 pub struct Regs {
    pub r9:  u64,
@@ -949,7 +946,7 @@ pub struct Regs {
    pub ret: u64,
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 impl Regs {
    /// The first four integer arguments, `rdi`, `rsi`, `rdx` and `rcx`.
    #[must_use]
@@ -1005,7 +1002,7 @@ pub unsafe fn observe(
 
 /// Saves the argument registers and `rax`, calls `observer(ctx, &regs)` on a
 /// 16-byte aligned stack and restores them.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
    // push rax, rdi, rsi, rdx, rcx, r8, r9; sub rsp, 0x80
    let mut code = vec![
@@ -1034,7 +1031,7 @@ fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
 
 /// Saves the argument registers, calls `observer(ctx, &regs)` on a 16-byte
 /// aligned stack with its shadow space and restores them.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
    let mut code = vec![
       0x51, 0x52, 0x41, 0x50, 0x41, 0x51, // push rcx, rdx, r8, r9

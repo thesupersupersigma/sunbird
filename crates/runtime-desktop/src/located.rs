@@ -523,7 +523,7 @@ fn key(image: &Image<'_>) -> String {
          // build.
          image
             .pdata
-            .and_then(|(_, addr, len)| image.read(addr, len))
+            .and_then(|pdata| image.read(pdata.addr, pdata.len))
             .map_or(0, fnv)
       },
       |id| fnv(id.as_bytes()),

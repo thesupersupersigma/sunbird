@@ -121,7 +121,7 @@ pub fn scale_fade(ix: &Index<'_>) -> Found<ScaleFade> {
       .ok_or("ScaleFade call after modal-scale not found")?;
 
    let before = &steps[call_at.saturating_sub(8)..call_at];
-   let sp = ix.isa.sp();
+   let sp = frame_base(ix, &steps);
    let base = before
       .iter()
       .rev()
@@ -160,7 +160,7 @@ pub fn scale_fade(ix: &Index<'_>) -> Found<ScaleFade> {
    Ok(ScaleFade {
       into_any: into_any.start,
       caller_loc,
-      layout: validate(frame(ix, window, anchor, &fields).layout(&fields, &clamped)?)?,
+      layout: validate(frame(ix, window, sp, anchor, &fields).layout(&fields, &clamped)?)?,
    })
 }
 
@@ -256,6 +256,19 @@ const fn paired(step: &Step) -> Option<(Reg, usize)> {
    }
 }
 
+/// The register `mana_modal_layer` addresses its frame from: `sp`, or the
+/// base pointer `x19` its prologue copies `sp` into on PE arm64.
+fn frame_base(ix: &Index<'_>, steps: &[Step]) -> Reg {
+   const BASE_POINTER: Reg = 19;
+   const PROLOGUE: usize = 24;
+   let sp = ix.isa.sp();
+   let copied = steps
+      .iter()
+      .take(PROLOGUE)
+      .any(|step| matches!(step.op, Op::Move { dst: BASE_POINTER, src } if src == sp));
+   if copied { BASE_POINTER } else { sp }
+}
+
 /// `ScaleFade`'s byte size: the end of the furthest `[x0 + offset]` load in
 /// `into_any`, or else its `memcpy` length (`mov w2, #size; bl`).
 fn size(into_any: &Func<'_>) -> Found<usize> {
@@ -336,8 +349,11 @@ fn reads_x1(steps: &[Step]) -> bool {
 }
 
 /// Reads [`Frame`] off `window`, whose `sp` holds still.
-fn frame(ix: &Index<'_>, window: &[Step], anchor: usize, fields: &Range<usize>) -> Frame {
-   let sp = ix.isa.sp();
+fn frame(ix: &Index<'_>, window: &[Step], sp: Reg, anchor: usize, fields: &Range<usize>) -> Frame {
+   let zero = ix.isa.zero();
+   // Where `x8` points into the frame when the walk can't tell, from `sp`
+   // being a base register.
+   let mut sret = None;
    let base = |offset: usize| fields.contains(&offset).then(|| offset - fields.start);
    let mut frame = Frame::default();
    // The stack slot each `q` register was loaded from.
@@ -364,7 +380,7 @@ fn frame(ix: &Index<'_>, window: &[Step], anchor: usize, fields: &Range<usize>) 
                   let byte = held.and_then(|held| u8::try_from(held).ok());
                   frame.byte_imm.extend(byte.map(|byte| (offset, byte)));
                },
-               4 if value == sp => frame.origin = base(offset).or(frame.origin),
+               4 if Some(value) == zero => frame.origin = base(offset).or(frame.origin),
                8 => {
                   if regs[usize::from(value)] == Val::Addr(anchor) {
                      frame.ptr_slot = Some(offset);
@@ -375,12 +391,24 @@ fn frame(ix: &Index<'_>, window: &[Step], anchor: usize, fields: &Range<usize>) 
             }
          },
          Op::Call(_) => {
-            if let Val::Stack(slot) = regs[8] {
-               frame.child_tmp = usize::try_from(slot).ok();
-            }
+            let slot = match regs[8] {
+               Val::Stack(slot) => usize::try_from(slot).ok(),
+               _ => sret,
+            };
+            frame.child_tmp = slot.or(frame.child_tmp);
          },
          _ => {},
       }
+      sret = match step.op {
+         Op::Move { dst: 8, src } if src == sp => Some(0),
+         Op::Offset {
+            reg: 8,
+            base,
+            offset,
+         } if base == sp => usize::try_from(offset).ok(),
+         _ if step.writes & 1 << 8 != 0 => None,
+         _ => sret,
+      };
       let Native::Arm64(Insn::Other(word)) = step.native else {
          return;
       };

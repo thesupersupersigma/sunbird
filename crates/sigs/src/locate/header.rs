@@ -393,14 +393,22 @@ fn node_svg(ix: &Index<'_>, child_node: usize) -> Found<NodeSvg> {
    // Other elements take a leaf too; `push_svg` is the one the node trees
    // `child_node` builds call most.
    let trees = ix.func(child_node)?.flat_callers();
-   let scored = pushes
-      .into_iter()
-      .filter_map(|(push, color)| {
-         let size = leaf_size(ix, push, color).ok()?;
-         let shared = ix.func(push).ok()?.flat_callers().and(&trees).len();
-         Some((push, color, size, shared))
-      })
-      .collect::<Vec<_>>();
+   let score = |outlined: bool| {
+      pushes
+         .iter()
+         .filter_map(|&(push, color)| {
+            let size = leaf_size(ix, push, color, outlined).ok()?;
+            let shared = ix.func(push).ok()?.flat_callers().and(&trees).len();
+            Some((push, color, size, shared))
+         })
+         .collect::<Vec<_>>()
+   };
+   let mut scored = score(false);
+   // Newer arm64 builds outline the trees' push into a chain of calls, one of
+   // which boxes the leaf.
+   if scored.iter().all(|&(.., shared)| shared == 0) {
+      scored = score(true);
+   }
    let most = scored.iter().map(|&(.., shared)| shared).max().unwrap_or(0);
    let common = scored
       .into_iter()
@@ -516,34 +524,61 @@ fn leaf_push(ix: &Index<'_>, steps: &[Step], site: usize, new: usize) -> Option<
 }
 
 /// The leaf's size: `push_svg` boxes it, allocating it with an alignment of 8,
-/// itself or in the first function it calls.
-fn leaf_size(ix: &Index<'_>, push: usize, color: usize) -> Found<usize> {
+/// itself or in the first function it calls, or in any it calls when
+/// `outlined`.
+fn leaf_size(ix: &Index<'_>, push: usize, color: usize, outlined: bool) -> Found<usize> {
    let isa = ix.isa;
    let (Some(first), Some(second)) = (isa.arg(0), isa.arg(1)) else {
       return Err("no argument registers".to_owned());
    };
    let push = ix.func(push)?;
+   let callees = if outlined {
+      push
+         .flat_steps()
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Call(callee) => ix.func(callee).ok().map(|callee| callee.flat_steps()),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>()
+   } else {
+      Vec::new()
+   };
    let boxes = push.call(0).ok().map(|callee| callee.steps());
-   [Some(push.steps()), boxes]
+   let mut sizes = [Some(push.steps()), boxes]
       .into_iter()
       .flatten()
-      .find_map(|steps| {
+      .chain(callees)
+      .flat_map(|steps| {
          let regs = regs_of(ix, &steps);
-         steps.iter().zip(&regs).find_map(|(step, regs)| {
-            if !matches!(step.op, Op::Call(_)) {
-               return None;
-            }
-            let ((Val::Imm(8), Val::Imm(size)) | (Val::Imm(size), Val::Imm(8))) =
-               (regs[usize::from(first)], regs[usize::from(second)])
-            else {
-               return None;
-            };
-            usize::try_from(size)
-               .ok()
-               .filter(|&size| color + 8 <= size && size <= 0x100)
-         })
+         steps
+            .iter()
+            .zip(&regs)
+            .filter_map(|(step, regs)| {
+               if !matches!(step.op, Op::Call(_)) {
+                  return None;
+               }
+               let ((Val::Imm(8), Val::Imm(size)) | (Val::Imm(size), Val::Imm(8))) =
+                  (regs[usize::from(first)], regs[usize::from(second)])
+               else {
+                  return None;
+               };
+               usize::try_from(size)
+                  .ok()
+                  .filter(|&size| color + 8 <= size && size <= 0x100)
+            })
+            .collect::<Vec<_>>()
       })
-      .ok_or_else(|| "node SVG leaf size not found".to_owned())
+      .collect::<Vec<_>>();
+   sizes.sort_unstable();
+   sizes.dedup();
+   match sizes[..] {
+      [size] => Ok(size),
+      [] => Err("node SVG leaf size not found".to_owned()),
+      _ => Err(format!("node SVG leaf sizes {sizes:#x?}")),
+   }
 }
 
 /// Discord's node text: a node of its own, colored, holding a text child.

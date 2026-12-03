@@ -108,14 +108,10 @@ struct Untranslated {
    zero: usize,
 }
 
-/// The settings header's render on macOS, see
-/// [`locate::SettingsTitle::header`].
-type HeaderFn = unsafe extern "C" fn(
-   sret: *mut c_void,
-   state: *mut c_void,
-   arg1: usize,
-   arg2: usize,
-) -> *mut c_void;
+/// The settings header's render on arm64, see
+/// [`locate::SettingsTitle::header`]. It reads up to four arguments, so the
+/// detour forwards four, or the render gets whatever the detour left in `x3`.
+type HeaderFn = unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize) -> *mut c_void;
 
 /// What names the active page in the pane's title while Sunbird is open.
 struct Title {
@@ -245,6 +241,8 @@ static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
 static ROWS: OnceLock<Rows> = OnceLock::new();
 static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// [`locate::SettingsTitle::state_arg`].
+static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether [`install`] hooked the section render that draws Sunbird's page.
 pub fn hooked() -> bool {
@@ -559,6 +557,7 @@ fn hook_header(
          "desktop settings: header hook failed",
       )
    }?;
+   HEADER_STATE_ARG.store(title.state_arg, Ordering::Release);
    let _ = ORIG_HEADER.set(header);
    Some(name)
 }
@@ -617,21 +616,25 @@ unsafe extern "C" fn name_detour(sret: *mut c_void, page: u8) -> *mut c_void {
 
 unsafe extern "C" fn header_detour(
    sret: *mut c_void,
-   state: *mut c_void,
-   arg1: usize,
-   arg2: usize,
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
 ) -> *mut c_void {
    let Some(orig) = ORIG_HEADER.get().copied() else {
       return sret;
    };
+   let state = [a0, a1, a2, a3]
+      .get(HEADER_STATE_ARG.load(Ordering::Acquire))
+      .map_or(ptr::null_mut(), |&arg| ptr::with_exposed_provenance_mut::<u8>(arg));
    if OPEN.load(Ordering::Acquire) && !state.is_null() {
       // SAFETY: `state` is Discord's live settings state, which holds the
       // active page byte at the offset `host::section` reads it at.
-      let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
+      let page = unsafe { *state.add(PAGE_OFFSET.load(Ordering::Acquire)) };
       TITLE_PAGE.store(u16::from(page), Ordering::Release);
    }
    // SAFETY: forwards all arguments verbatim to the original render.
-   let out = unsafe { orig(sret, state, arg1, arg2) };
+   let out = unsafe { orig(sret, a0, a1, a2, a3) };
    TITLE_PAGE.store(UNTITLED, Ordering::Release);
    out
 }

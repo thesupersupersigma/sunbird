@@ -25,11 +25,11 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "EUPL-1.2"
-version = "0.6.4"
+version = "0.6.7"
 
 [workspace.dependencies]
 android_logger          = { default-features = false, version = "0.15" }
-base64                  = "0.22"
+base64                  = "0.23"
 crc32fast               = "1"
 flub                    = "0.1"
 futures                 = { default-features = false, features = [ "async-await", "executor", "std" ], version = "0.3" }
@@ -62,7 +62,7 @@ rquickjs                = { features = [ "parallel" ], version = "0.14" }
 rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.43" }
 serde                   = { features = [ "derive" ], version = "1" }
 serde_json              = { features = [ "raw_value" ], version = "1" }
-syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "2" }
+syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "3" }
 sunhook-sys             = { git = "https://github.com/sunbird-tools/sunhook" }
 wasmtime                = { default-features = false, features = [
   "async",

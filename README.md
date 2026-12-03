@@ -15,7 +15,7 @@ A client modification and plugin platform for Discord Phoenix.
 
 Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Underneath is a sandboxed TypeScript runtime with its own typed plugin API.
 
-Sunbird runs on Android, iOS, Windows, Linux, and macOS (Apple silicon). No root or Xposed is needed, and on desktop Discord's own files stay untouched, so a Discord update does not undo the mod.
+Sunbird runs on Android, iOS, Windows, Linux, and macOS. No root or Xposed is needed, and on desktop Discord's own files stay untouched, so a Discord update does not undo the mod.
 
 Phoenix is still an unreleased alpha, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Alpha bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
 
@@ -32,7 +32,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
   ```
 
-- **macOS (Apple silicon):** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once. If banners or Dock badges are missing, open **System Settings → Notifications**, select **Discord Phoenix** (or **Sunbird** if listed), and turn on **Allow Notifications** and **Badge application icon**.
+- **macOS:** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once. If banners or Dock badges are missing, open **System Settings → Notifications**, select **Discord Phoenix** (or **Sunbird** if listed), and turn on **Allow Notifications** and **Badge application icon**.
 
   ```sh
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh
@@ -233,7 +233,7 @@ Most people only need the site above. To build Sunbird itself, start with the la
 | `crates/runtime` | The shared QuickJS plugin runtime and the `phoenix` API. |
 | `crates/runtime-mobile` | Android and iOS: the UI-op bridge, Settings pages, and UI patches. |
 | `crates/runtime-desktop` | Desktop: GPUI hooks, HTTP transport hooks, Sunbird pages in User Settings, and the tray. |
-| `crates/inject` | The Windows launcher (`sunbird-windows-x86_64.exe`). |
+| `crates/inject` | The Windows launcher (`sunbird-windows-x86_64.exe` and `sunbird-windows-aarch64.exe`). |
 | `crates/hook`, `crates/sigs`, `crates/sigscan` | Native hooking, build-independent binary locators, and the `sigscan` CLI. |
 | `crates/ui-mobile`, `crates/wire` | Mobile UI-op and bridge frame codecs. |
 | `crates/ui-desktop` | Desktop host primitives: clipboard, URLs, notifications, tray, and GPUI surface hooks. |

@@ -134,8 +134,8 @@ macro_rules! shim {
    };
 }
 
-// ELF spells the page and low-12 relocations differently from Mach-O.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+// ELF and COFF spell the page and low-12 relocations differently from Mach-O.
+#[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
 macro_rules! shim {
    ($name:ident, $off:ident, $original:ident) => {
       #[unsafe(naked)]

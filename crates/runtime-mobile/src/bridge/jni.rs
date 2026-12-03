@@ -12,7 +12,10 @@
 //! never see phoenix's own calls.
 
 use std::{
-   ffi::c_void,
+   ffi::{
+      CStr,
+      c_void,
+   },
    mem::offset_of,
    ptr,
    sync::{
@@ -40,6 +43,7 @@ use jni_sys::{
    jboolean,
    jbyteArray,
    jclass,
+   jint,
    jlong,
    jmethodID,
    jobject,
@@ -74,7 +78,18 @@ use crate::{
 };
 
 const FUNCTION0: Class = class!(kotlin::jvm::functions::Function0);
-const WASM_RUNTIME: Class = class!(com::discord::nativeapp::bridge::WasmRuntime);
+/// `WasmRuntime` and its `nativeDispatch` export in each package Discord has
+/// kept the bridge in. Older builds lack `leyline`.
+const WASM_RUNTIMES: [(Class, &CStr); 2] = [
+   (
+      class!(com::discord::nativeapp::leyline::bridge::WasmRuntime),
+      c"Java_com_discord_nativeapp_leyline_bridge_WasmRuntime_nativeDispatch",
+   ),
+   (
+      class!(com::discord::nativeapp::bridge::WasmRuntime),
+      c"Java_com_discord_nativeapp_bridge_WasmRuntime_nativeDispatch",
+   ),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Method {
@@ -91,9 +106,16 @@ static GUEST_HOST: AtomicPtr<_jobject> = AtomicPtr::new(ptr::null_mut());
 static INVOKE_METHOD: AtomicPtr<_jmethodID> = AtomicPtr::new(ptr::null_mut());
 static NATIVES_BOUND: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_DISPATCH: OnceLock<DispatchFn> = OnceLock::new();
-/// `GuestHost.d([B, Function0)`, which queues a view frame for the
-/// `wasm-guest` thread. Rust drops a `nativeDispatch` from any other thread.
+/// `GuestHost.d`, which queues a view frame for the `wasm-guest` thread. Rust
+/// drops a `nativeDispatch` from any other thread.
 static ENQUEUE_METHOD: AtomicPtr<_jmethodID> = AtomicPtr::new(ptr::null_mut());
+/// `GuestHost`'s class as a global reference when `d` is the static
+/// `d(GuestHost, [B, Function0, <type>, int)`, null for the instance
+/// `d([B, Function0)`.
+static ENQUEUE_CLASS: AtomicPtr<_jobject> = AtomicPtr::new(ptr::null_mut());
+/// The static `d`'s last argument, which takes the `Function0` and the next
+/// argument at their null defaults.
+const ENQUEUE_DEFAULTS: jint = 0b110;
 /// Sentinel passed through `GuestHost.d` to wake `wasm-guest` and drain
 /// the deferred frames. Never matches a real view frame (`00 00 00 00 01
 /// 01`).
@@ -213,34 +235,151 @@ fn inject_here(frame: &[u8]) -> bool {
    unsafe {
       let mut method = ENQUEUE_METHOD.load(Ordering::Acquire);
       if method.is_null() {
-         let class = jni!(env, GetObjectClass, guest_host);
-         method = jni!(
-            env,
-            GetMethodID,
-            class,
-            c"d".as_ptr(),
-            signature!(([byte], FUNCTION0) -> void).as_ptr()
-         );
-         jni!(env, DeleteLocalRef, class);
-         if clear_exception(env) || method.is_null() {
-            log::warn!("bridge: GuestHost has no d([B, Function0)");
+         let Some((found, class)) = enqueue_method(env, guest_host) else {
+            log::warn!("bridge: GuestHost has no d to queue frames");
             return false;
-         }
+         };
+         method = found;
+         ENQUEUE_CLASS.store(class, Ordering::Release);
          ENQUEUE_METHOD.store(method, Ordering::Release);
       }
       let Some((array, _)) = new_bytes(env, body) else {
          return false;
       };
-      jni!(
-         env,
-         CallVoidMethodA,
-         guest_host,
-         method,
-         [jvalue { l: array }, jvalue { l: ptr::null_mut() }].as_ptr()
-      );
+      let class = ENQUEUE_CLASS.load(Ordering::Acquire);
+      if class.is_null() {
+         jni!(
+            env,
+            CallVoidMethodA,
+            guest_host,
+            method,
+            [jvalue { l: array }, jvalue { l: ptr::null_mut() }].as_ptr()
+         );
+      } else {
+         let args = [
+            jvalue { l: guest_host },
+            jvalue { l: array },
+            jvalue { l: ptr::null_mut() },
+            jvalue { l: ptr::null_mut() },
+            jvalue { i: ENQUEUE_DEFAULTS },
+         ];
+         jni!(env, CallStaticVoidMethodA, class, method, args.as_ptr());
+      }
       jni!(env, DeleteLocalRef, array);
       !clear_exception(env)
    }
+}
+
+/// `GuestHost.d` and, for the static one, a global reference to its class.
+///
+/// # Safety
+///
+/// `env` is the current thread's `JNIEnv`, and `guest_host` is a live object.
+unsafe fn enqueue_method(env: *mut JNIEnv, guest_host: jobject) -> Option<(jmethodID, jobject)> {
+   // SAFETY: forwarded from the caller. Each id is checked before its call,
+   // and the local frame frees every reference made here.
+   unsafe {
+      if jni!(env, PushLocalFrame, 16) != JNI_OK {
+         clear_exception(env);
+         return None;
+      }
+      let class = jni!(env, GetObjectClass, guest_host);
+      let instance = jni!(
+         env,
+         GetMethodID,
+         class,
+         c"d".as_ptr(),
+         signature!(([byte], FUNCTION0) -> void).as_ptr()
+      );
+      clear_exception(env);
+      let found = if instance.is_null() {
+         static_enqueue(env, class).and_then(|method| {
+            let global = jni!(env, NewGlobalRef, class);
+            (!global.is_null()).then_some((method, global))
+         })
+      } else {
+         Some((instance, ptr::null_mut()))
+      };
+      clear_exception(env);
+      jni!(env, PopLocalFrame, ptr::null_mut());
+      found
+   }
+}
+
+/// The one static `(GuestHost, [B, Function0, <type>, int)` on `class`, found
+/// by its reflected text since its name and fourth argument's class are
+/// obfuscated. None when several match.
+///
+/// # Safety
+///
+/// `env` is the current thread's `JNIEnv` inside a local frame, and `class` is
+/// `GuestHost`'s class.
+unsafe fn static_enqueue(env: *mut JNIEnv, class: jclass) -> Option<jmethodID> {
+   // SAFETY: forwarded from the caller. Each id and object is checked before
+   // the call that uses it.
+   unsafe {
+      let class_class = CLASS.find(env).ok()?;
+      let declared = jni!(
+         env,
+         GetMethodID,
+         class_class,
+         c"getDeclaredMethods".as_ptr(),
+         c"()[Ljava/lang/reflect/Method;".as_ptr()
+      );
+      if declared.is_null() {
+         return None;
+      }
+      let methods = jni!(env, CallObjectMethodA, class, declared, ptr::null());
+      if methods.is_null() || clear_exception(env) {
+         return None;
+      }
+      let mut found = Vec::new();
+      for index in 0..jni!(env, GetArrayLength, methods) {
+         let method = jni!(env, GetObjectArrayElement, methods, index);
+         let method_class = jni!(env, GetObjectClass, method);
+         let to_string = jni!(
+            env,
+            GetMethodID,
+            method_class,
+            c"toString".as_ptr(),
+            signature!(() -> STRING).as_ptr()
+         );
+         let text = if to_string.is_null() {
+            None
+         } else {
+            let string = jni!(env, CallObjectMethodA, method, to_string, ptr::null());
+            let read = read_string(env, string);
+            jni!(env, DeleteLocalRef, string);
+            read
+         };
+         jni!(env, DeleteLocalRef, method_class);
+         if text.as_deref().is_some_and(is_static_enqueue) {
+            found.push(jni!(env, FromReflectedMethod, method));
+         }
+         jni!(env, DeleteLocalRef, method);
+      }
+      jni!(env, DeleteLocalRef, methods);
+      match found[..] {
+         [method] if !method.is_null() => Some(method),
+         _ => None,
+      }
+   }
+}
+
+/// Whether a reflected method reads `static void ...GuestHost.<name>(...GuestHost,
+/// byte[], kotlin.jvm.functions.Function0, <type>, int)`. The name is obfuscated
+/// too (`d` on 358202, `e` on 358203).
+fn is_static_enqueue(text: &str) -> bool {
+   let Some((head, params)) = text.strip_suffix(')').and_then(|text| text.split_once('(')) else {
+      return false;
+   };
+   let params = params.split(',').collect::<Vec<_>>();
+   head.contains(" static void ")
+      && head.rsplit_once('.').is_some_and(|(owner, _)| owner.ends_with(".GuestHost"))
+      && matches!(
+         params[..],
+         [host, "byte[]", "kotlin.jvm.functions.Function0", _, "int"] if host.ends_with(".GuestHost")
+      )
 }
 
 /// Which `GuestHost` method `method` is, cached per method id.
@@ -294,7 +433,7 @@ unsafe fn method_kind(env: *mut JNIEnv, obj: jobject, method: jmethodID) -> Meth
             env,
             jni!(env, CallObjectMethodA, class, class_name, ptr::null()),
          )?;
-         if !owner.contains("nativeapp.bridge.GuestHost") {
+         if !owner.contains("bridge.GuestHost") {
             return Some(Method::Other);
          }
          Some(match name.as_str() {
@@ -531,17 +670,17 @@ unsafe fn bind_natives(env: *mut JNIEnv, guest_host: jobject) {
          c"liblibdiscord_wasm_host.so".as_ptr(),
          libc::RTLD_NOW | libc::RTLD_NOLOAD,
       );
-      let symbol = if handle.is_null() {
-         ptr::null_mut()
+      if handle.is_null() {
+         None
       } else {
-         libc::dlsym(
-            handle,
-            c"Java_com_discord_nativeapp_bridge_WasmRuntime_nativeDispatch".as_ptr(),
-         )
-      };
-      (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, DispatchFn>(symbol))
+         WASM_RUNTIMES.into_iter().find_map(|(class, export)| {
+            let symbol = libc::dlsym(handle, export.as_ptr());
+            (!symbol.is_null())
+               .then(|| (class, std::mem::transmute::<*mut c_void, DispatchFn>(symbol)))
+         })
+      }
    };
-   let Some(original) = original else {
+   let Some((wasm_runtime, original)) = original else {
       log::warn!("bridge: nativeDispatch symbol not found");
       return;
    };
@@ -553,7 +692,7 @@ unsafe fn bind_natives(env: *mut JNIEnv, guest_host: jobject) {
    // SAFETY: forwarded from the caller. The method entry points at a function
    // with the JNI signature `(J[B)Z` declares.
    unsafe {
-      let Some(runtime) = load_class(env, guest_host, WASM_RUNTIME) else {
+      let Some(runtime) = load_class(env, guest_host, wasm_runtime) else {
          log::warn!("bridge: WasmRuntime class not found");
          return;
       };

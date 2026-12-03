@@ -177,7 +177,7 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
          Op::Ret => ended = true,
          _ => ended = jumps_away(step),
       }
-      if calls(step) {
+      if calls(step) && !probes_stack(isa, steps, index) {
          for (reg, val) in regs.iter_mut().enumerate() {
             if isa.caller_saved() & 1 << reg != 0 {
                *val = Val::Unknown;
@@ -259,16 +259,21 @@ pub fn follow(
    }
 }
 
-/// Whether the call at `steps[index]` is Win64's `__chkstk`, which a frame over
-/// a page opens with as `mov eax, size; call __chkstk` and which keeps every
-/// register but `rax`.
+/// Whether the call at `steps[index]` is Windows' `__chkstk`, which a frame
+/// over a page opens with as `mov eax, size; call __chkstk` on x86-64 (keeping
+/// every register but `rax`) and `mov x15, size / 16; bl __chkstk` on arm64
+/// (keeping all but `x16` and `x17`).
 #[cfg(desktop_locators)]
 fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
-   isa == (Isa::X86_64 { win64: true })
-      && index
-         .checked_sub(1)
-         .and_then(|at| steps.get(at))
-         .is_some_and(|before| matches!(before.op, Op::Imm { reg, .. } if reg == isa.ret()))
+   let size = match isa {
+      Isa::X86_64 { win64: true } => isa.ret(),
+      Isa::Aarch64 => 15,
+      _ => return false,
+   };
+   index
+      .checked_sub(1)
+      .and_then(|at| steps.get(at))
+      .is_some_and(|before| matches!(before.op, Op::Imm { reg, .. } if reg == size))
 }
 
 #[cfg(not(desktop_locators))]

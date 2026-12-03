@@ -47,8 +47,8 @@ if [ "${1:-}" = --uninstall ]; then
    exit 0
 fi
 
-if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
-   echo "Discord Phoenix for macOS runs on Apple silicon only." >&2
+if [ "$(uname -s)" != Darwin ]; then
+   echo "This installer is for macOS." >&2
    exit 1
 fi
 
@@ -137,6 +137,15 @@ site=$(q "$site")
 discord=$(q "$discord")
 app=$(q "$app")
 copy="\$home/Sunbird.app"
+# Intel Macs, and Apple silicon running Discord's Intel build under Rosetta,
+# load the x86_64 loader.
+arch=arm64
+case \$(/usr/bin/file -b "\$discord/Contents/MacOS/Discord" 2>/dev/null) in
+   *arm64*) ;;
+   *x86_64*) arch=x86_64 ;;
+esac
+[ "\$(/usr/bin/uname -m)" = x86_64 ] && arch=x86_64
+loader_fits() { /usr/bin/file -b "\$home/libphoenix.dylib" 2>/dev/null | grep -q "\$arch"; }
 # Bumped when the copy's branding changes, so existing copies are rebuilt.
 brand=4
 fetch() { /usr/bin/curl -fsSL --proto $proto --proto-redir =https "\$@" 2>/dev/null; }
@@ -153,7 +162,7 @@ fail() {
 # already here is kept when they turn updates off. --update always checks.
 conf="\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}/sunbird/launcher.conf"
 manifest= version=
-if [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix.dylib" ] ||
+if [ "\${1:-}" = --update ] || ! loader_fits ||
    ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null; then
    manifest=\$(fetch --max-time 5 "\$site/version.json")
    version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
@@ -175,12 +184,12 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
    rm -f "\$tmp"
 fi
 unset SUNBIRD_SELF_UPDATED
-if [ -n "\$version" ] && { [ ! -f "\$home/libphoenix.dylib" ] || [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
+if [ -n "\$version" ] && { ! loader_fits || [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
    # dyld refuses to start Discord when the inserted library isn't one, so a
    # captive portal's page must never replace it.
-   want=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"libphoenix-macos-arm64.dylib": *\([0-9]*\).*/\1/p')
+   want=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"libphoenix-macos-\$arch.dylib": *\([0-9]*\).*/\1/p')
    tmp=\$(mktemp "\$home/libphoenix.dylib.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/libphoenix-macos-arm64.dylib" &&
+   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/libphoenix-macos-\$arch.dylib" &&
       [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
       mv "\$tmp" "\$home/libphoenix.dylib"
       echo "\$version" >"\$home/version"

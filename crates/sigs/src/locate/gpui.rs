@@ -4,6 +4,11 @@
 
 use std::collections::HashMap;
 
+use phoenix_hook::{
+   arm64::Insn,
+   image::Format,
+};
+
 use crate::{
    Found,
    index::{
@@ -61,8 +66,8 @@ pub struct Gpui {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct HoverStyle {
    pub slot:    usize,
-   /// `StyleRefinement::default(out)`, which Linux builds inline into
-   /// `Interactivity::default` instead.
+   /// `StyleRefinement::default(out)`, which Linux builds and Windows builds
+   /// since 2.0 inline into `Interactivity::default` instead.
    pub default: Option<usize>,
 }
 
@@ -99,12 +104,16 @@ pub fn hover_style(
       .iter()
       .flat_map(|func| {
          // Build 2383 schedules a spill reload between the test and its
-         // branch; loads from the frame never set flags.
+         // branch; loads from the frame never set flags. macOS schedules a
+         // register move there, which never sets them either.
          let steps = func.steps();
          let frame = super::message::frame(ix, &steps);
          steps
             .into_iter()
-            .filter(|step| !matches!(step.op, Op::Load { base, .. } if frame.contains(&base)))
+            .filter(|step| {
+               !matches!(step.op, Op::Load { base, .. } if frame.contains(&base))
+                  && !matches!(step.op, Op::Move { .. })
+            })
             .collect::<Vec<_>>()
             .windows(6)
             .filter_map(|steps| hover_cursor_test(ix, steps, base, cursor))
@@ -118,12 +127,10 @@ pub fn hover_style(
       return Err(format!("hover style boxes: {slots:x?}"));
    };
    let init = boxed_init(ix, gpui.div_new, layout.div.interactivity_size)?;
-   let default = match boxed_init(ix, init, layout.style.bytes) {
-      Ok(default) => Some(default),
-      Err(_) if ix.isa == (Isa::X86_64 { win64: false }) => None,
-      Err(err) => return Err(err),
-   };
-   Ok(HoverStyle { slot: *slot, default })
+   Ok(HoverStyle {
+      slot:    *slot,
+      default: boxed_init(ix, init, layout.style.bytes).ok(),
+   })
 }
 
 fn hover_cursor_test(ix: &Index<'_>, steps: &[Step], style: isize, cursor: isize) -> Option<usize> {
@@ -263,6 +270,7 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       .iter()
       .filter(|&&(site, callee)| {
          ix.function(callee).is_some_and(|func| func.size() > GLUE)
+            && !ix.is_block_copy(callee)
             && !gap_loads(site).any(|target| (hit..hit + BLOB).contains(&target))
       })
       .map(|&(_, callee)| callee)
@@ -306,7 +314,9 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
    let action_row = after_btn[row_at];
    let button_on_click = *after_btn[..row_at]
       .iter()
-      .rfind(|&&callee| ix.function(callee).is_some_and(|func| func.size() > GLUE))
+      .rfind(|&&callee| {
+         ix.function(callee).is_some_and(|func| func.size() > GLUE) && !ix.is_block_copy(callee)
+      })
       .ok_or("Button::on_click not found before ActionRow")?;
    let div_into_any = *after_btn
       .get(row_at + 1)
@@ -454,6 +464,9 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
    const FORCE_UPDATE: u64 = 0x405 - 0x401;
    // The `bt` and the compare follow the bias within this many steps.
    const REACH: usize = 8;
+   if ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe {
+      return window_validation_arm64(ix);
+   }
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("GPUI's window procedure is Windows only".to_owned());
    }
@@ -539,13 +552,69 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
          found.push(usize::try_from(check.memory_displacement64()).unwrap_or(usize::MAX));
       }
    }
-   let offset = crate::one("GPUI window validation check", &found)?;
+   validation_offset(&found)
+}
+
+fn validation_offset(found: &[usize]) -> Found<usize> {
+   let offset = crate::one("GPUI window validation check", found)?;
    if !(0x400..=0x4000).contains(&offset) {
       return Err(format!(
          "GPUI window validation offset out of range ({offset:#x})"
       ));
    }
    Ok(offset)
+}
+
+/// [`window_validation`] on Windows arm64: `sub index, msg, #0x401`, the
+/// bound, `lsl bit, #1, index` tested against the mask, then `ldr field,
+/// [rc, #offset]` and `cmp wparam, field`.
+fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
+   const FORCE_UPDATE: u64 = 0x405 - 0x401;
+   const REACH: usize = 10;
+   let steps = window_proc(ix)?.steps();
+   let mut found = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Native::Arm64(Insn::Other(word)) = step.native else {
+         continue;
+      };
+      if word & 0x7FFF_FC00 != 0x5110_0400 {
+         continue;
+      }
+      let index = (word & 0x1F) as Reg;
+      let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
+      let bounded = near.iter().any(|step| {
+         matches!(
+            step.op,
+            Op::Cmp { reg, value } if reg == index && (FORCE_UPDATE..64).contains(&value)
+         )
+      });
+      let Some(shift) = near.iter().position(|step| {
+         matches!(step.native, Native::Arm64(Insn::Other(word))
+            if word & 0x7FE0_FC00 == 0x1AC0_2000 && ((word >> 16) & 0x1F) as Reg == index)
+      }) else {
+         continue;
+      };
+      let check = near[shift + 1..].windows(2).find_map(|pair| {
+         let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = pair[0].op
+         else {
+            return None;
+         };
+         matches!(pair[1].native, Native::Arm64(Insn::CmpReg { rm, wide: true, .. }) if rm == reg)
+            .then_some((base, offset))
+      });
+      if let (true, Some((base, offset))) = (bounded, check)
+         && base != 31
+         && base != 29
+      {
+         found.push(usize::try_from(offset).unwrap_or(usize::MAX));
+      }
+   }
+   validation_offset(&found)
 }
 
 /// The window procedure in GPUI's `WNDCLASSW { lpfnWndProc, ..,
@@ -571,6 +640,19 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
                && let Val::Stack(at) = regs[usize::from(base)]
             {
                stores.push((at + offset, regs[usize::from(value)]));
+            }
+            // arm64 fills the class two fields at a time.
+            if let Op::StorePair {
+               values,
+               base,
+               offset,
+               size: 8,
+            } = step.op
+               && let Val::Stack(at) = regs[usize::from(base)]
+            {
+               for (field, value) in (0..).zip(values) {
+                  stores.push((at + offset + field * 8, regs[usize::from(value)]));
+               }
             }
          });
          for &(slot, _) in stores.iter().filter(|&&(_, value)| value == Val::Addr(hit)) {

@@ -108,7 +108,8 @@ fn menu_item_runs(ix: &Index<'_>, id: &[u8], handler: usize) -> bool {
       .literal(b"MessageContextMenu")
       .filter(|func| func.size() > 0x1000);
    builders.iter().any(|builder| {
-      let steps = builder.steps();
+      // arm64 can set the length in an outlined stub.
+      let steps = builder.flat_steps();
       steps.iter().enumerate().any(|(at, step)| {
          let Op::Addr { target, .. } = step.op else {
             return false;

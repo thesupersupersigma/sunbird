@@ -28,6 +28,7 @@ use crate::{
          Val,
       },
    },
+   locate::x86_frame,
 };
 
 const SOURCE: &str = "elements/div.rs";
@@ -238,11 +239,31 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
    let mut bias = HashMap::from([(base, 0_isize)]);
    let mut spills = HashMap::<(Reg, isize), isize>::new();
    let mut writes = Vec::new();
+   let mut half = None;
    for step in steps {
-      writes.extend(accesses(ix, step).into_iter().filter_map(|access| {
-         let at = bias.get(&access.base)?;
-         access.write.then_some((at + access.offset, access.size))
-      }));
+      let here = accesses(ix, step)
+         .into_iter()
+         .filter_map(|access| {
+            let at = bias.get(&access.base)?;
+            access.write.then_some((at + access.offset, access.size))
+         })
+         .collect::<Vec<(isize, usize)>>();
+      // macOS copies 16 bytes as two 8-byte stores in a row.
+      match (half, &here[..]) {
+         (Some(low), &[(high, 8)]) if high == low + 8 => {
+            writes.pop();
+            writes.push((low, 16));
+            half = None;
+         },
+         (_, &[(at, 8)]) => {
+            writes.push((at, 8));
+            half = Some(at);
+         },
+         _ => {
+            writes.extend(here);
+            half = None;
+         },
+      }
       match step.op {
          Op::Offset {
             reg,
@@ -406,8 +427,9 @@ struct Pushed {
 }
 
 pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
-   // `add`, `lea`, `push 1; pop` and the jump on ELF builds.
-   const HEAD: usize = 6;
+   // `add`, `lea`, `push 1; pop` and the jump on ELF builds, after macOS's
+   // `push rbp; mov rbp, rsp`.
+   const HEAD: usize = 8;
    const CALL_SLOT: usize = 5;
    x86(ix)?;
    let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
@@ -417,7 +439,9 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
          if reg == vec && base == vec && LISTENERS.contains(&offset))
    };
    let pushes = ix
-      .heads(HEAD, |head| head.iter().take(2).any(opens))
+      .heads(HEAD, |head| {
+         head[x86_frame(ix, head)..].iter().take(2).any(opens)
+      })
       .into_iter()
       .filter_map(|func| {
          let head = func.head(HEAD);
@@ -507,7 +531,10 @@ fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usi
    let mut bounds = Vec::new();
    let mut bytes = Vec::new();
    let mut floats = Vec::new();
+   // macOS reads the 16 bytes as two 8-byte loads in a row.
+   let mut half = None;
    for ((step, hitboxes), events) in steps.iter().zip(hitboxes).zip(events) {
+      let low = half.take();
       for access in accesses(ix, step)
          .into_iter()
          .filter(|access| !access.write)
@@ -515,8 +542,14 @@ fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usi
          let Ok(at) = usize::try_from(access.offset) else {
             continue;
          };
-         if hitboxes & 1 << access.base != 0 && access.size == 16 {
+         let hitbox = hitboxes & 1 << access.base != 0;
+         if hitbox && access.size == 16 {
             bounds.push(at);
+         } else if hitbox && access.size == 8 {
+            match low {
+               Some(low) if low + 8 == at => bounds.push(low),
+               _ => half = Some(at),
+            }
          } else if events & 1 << access.base != 0 {
             match access.size {
                1 => bytes.push(at),
@@ -569,13 +602,20 @@ fn pushed_wrappers(ix: &Index<'_>, push: usize, listeners: isize) -> Vec<usize> 
          let Val::Addr(table) = regs[usize::from(vtable)] else {
             return;
          };
+         // A zero-sized listener's box allocation can sit between the
+         // vector's address and the call, leaving `vec` a copy of it.
+         let mut held = vec;
          let field = steps[at.saturating_sub(REACH)..at]
             .iter()
             .rev()
             .find_map(|prev| {
                match prev.op {
-                  Op::Offset { reg, offset, .. } if reg == vec => Some(offset),
-                  _ if prev.writes & 1 << vec != 0 => Some(isize::MIN),
+                  Op::Offset { reg, offset, .. } if reg == held => Some(offset),
+                  Op::Move { dst, src } if dst == held => {
+                     held = src;
+                     None
+                  },
+                  _ if prev.writes & 1 << held != 0 => Some(isize::MIN),
                   _ => None,
                }
             });

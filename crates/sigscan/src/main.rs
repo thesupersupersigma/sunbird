@@ -31,7 +31,10 @@ use misstep::{
 };
 use phoenix_hook::{
    arm64,
-   image::Image,
+   image::{
+      Format,
+      Image,
+   },
    pattern::Pattern,
    x86,
 };
@@ -73,7 +76,7 @@ fn main() -> misstep::Result<()> {
    }
    let parsed = BinaryFile::parse(path, &data)?;
    let image = parsed.image();
-   let base = image.pdata.map_or(0, |(base, ..)| base);
+   let base = image.pdata.map_or(0, |pdata| pdata.image_base);
    let addr = |at: usize| -> misstep::Result<usize> {
       let text = args.get(at).context(USAGE)?;
       let value = usize::from_str_radix(text.trim_start_matches("0x"), 16)
@@ -339,7 +342,7 @@ fn check(
             },
          );
          report("notification gate", locate::notification_gate(ix).map(at));
-         if abi == x86::Abi::SysV {
+         if abi == x86::Abi::SysV && !macho {
             report(
                "va scaler lookup",
                locate::video::va_scaler(ix).map(|skip| at(skip.site)),
@@ -579,7 +582,7 @@ fn check(
                "relaunch script",
                locate::macos::relaunch_script(ix).map(at),
             );
-         } else {
+         } else if image.format != Format::Pe {
             report(
                "va scaler",
                locate::video::va_scaler(ix).map(|skip| at(skip.site)),
@@ -904,9 +907,10 @@ impl Tools<'_> {
 
 fn modal_line(found: &locate::modal::Modal) -> String {
    format!(
-      "overlay {:#x}, push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, footer {:#x}, div_id \
-       {:#x}, {:x?}, {:x?}",
+      "overlay {:#x} ({} args), push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, footer {:#x}, \
+       div_id {:#x}, {:x?}, {:x?}",
       found.overlay_render,
+      found.overlay_args,
       found.vec_push_any,
       found.modal_new,
       found.modal_into_any,
