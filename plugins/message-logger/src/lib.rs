@@ -68,9 +68,11 @@ use sunbird::plugin::{
       Mounted,
       Piece,
       Rendered,
+      add_hover_action,
       add_message_action,
       decorate,
       hide_message_items,
+      hide_hover_buttons,
       toast,
    },
 };
@@ -180,6 +182,8 @@ enum Hook {
    Highlight,
    Parent,
    Items,
+   HoverClear,
+   HoverOnly,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -263,6 +267,7 @@ thread_local! {
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static HIDING: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static HOVER_ONLY: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static PARENTS: RefCell<HashMap<u64, Parent>> = RefCell::new(HashMap::new());
 }
 
@@ -1091,6 +1096,21 @@ impl Plugin for MessageLogger {
       // Phones and Desktop builds whose menu items aren't found refuse it, and
       // the rows only stay there.
       HIDING.set(hide_message_items(Hook::Items.into()).ok());
+      // Vencord's hover bar button, alone on deleted messages. Phones and builds without the
+      // bar refuse both, which leaves the menu rows.
+      if let Ok(button) = add_hover_action(Hook::HoverClear.into(), &MessageAction {
+         row:         Choice {
+            label:  "Clear history".to_owned(),
+            icon:   Some(Icon::Mana("PaperClock".to_owned())),
+            danger: false,
+         },
+         priority:    0,
+         conditional: true,
+         children:    Vec::new(),
+      }) {
+         ACTIONS.with_borrow_mut(|actions| actions.push(button));
+         HOVER_ONLY.set(hide_hover_buttons(Hook::HoverOnly.into()).ok());
+      }
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
          method:   Some(Method::Get),
@@ -1457,8 +1477,8 @@ impl Plugin for MessageLogger {
       STATE.with_borrow(|state| {
          state.seen.get(&id).is_some_and(|entry| {
             match tag {
-               Hook::Clear => has_history(entry),
-               Hook::Highlight => entry.deleted_at.is_some(),
+               Hook::Clear | Hook::HoverClear => has_history(entry),
+               Hook::Highlight | Hook::HoverOnly => entry.deleted_at.is_some(),
                _ => false,
             }
          })
@@ -1499,7 +1519,7 @@ impl Plugin for MessageLogger {
          return;
       };
       match tag {
-         Hook::Clear => clear_history(id, message),
+         Hook::Clear | Hook::HoverClear => clear_history(id, message),
          Hook::Highlight => {
             STATE.with_borrow_mut(|state| {
                if !state.plain.remove(&id) {

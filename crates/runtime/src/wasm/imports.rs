@@ -1454,6 +1454,7 @@ pub enum Mounted {
    MessageItems(u64),
    Page(u64),
    FolderIcon(u64),
+   HoverHider(u64),
 }
 
 impl Mounted {
@@ -1479,6 +1480,7 @@ impl Drop for Mounted {
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
          Self::MessageItems(id) => actions::remove_item_filter(id),
+         Self::HoverHider(id) => actions::remove_hider(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -2066,6 +2068,23 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::MessageItems(id))
          .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn add_hover_action(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_hover(tag, action)
+   }
+
+   fn hide_hover_buttons(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_hider(id, self.session.clone(), tag)?;
+      self.table.push(Mounted::HoverHider(id)).map_err(|_| {
+         actions::remove_hider(id);
+         ui::UiError::Failed
+      })
    }
 
    fn current_place(&mut self) -> Place {

@@ -321,7 +321,7 @@ pub mod buttons {
          s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
       });
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, 0.0) {
+         if let Some(cell) = icon_button(button, 0.0, &MOUSE_VTBL) {
             ours = push_cell(ours, cell, button, "sunbird-composer");
          }
       }
@@ -342,7 +342,7 @@ pub mod buttons {
          return;
       };
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS) {
+         if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS, &MOUSE_VTBL) {
             ours = push_cell(ours, cell, button, "sunbird-account");
          }
       }
@@ -356,7 +356,7 @@ pub mod buttons {
 
    /// `row` with `cell` added, inside a tooltip of `button`'s label when
    /// tooltips were found. `prefix` names the tooltip's element.
-   fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
+   pub fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
       match CLICKABLE.get() {
          Some(found) => {
             push_any(&mut row, &mut tooltipped(cell, button, found, prefix));
@@ -453,8 +453,13 @@ pub mod buttons {
    }
    /// A button drawn like the chat bar's own: its icon in Discord's
    /// interactive icon color, or the plugin's tint while it has one, with
-   /// `pad_rems` around it.
-   fn icon_button(button: &Button, pad_rems: f32) -> Option<RawDiv> {
+   /// `pad_rems` around it. A press reaches `press` with the button's id as
+   /// its data pointer.
+   pub fn icon_button(
+      button: &Button,
+      pad_rems: f32,
+      press: &'static RcFnVtbl,
+   ) -> Option<RawDiv> {
       let color = button.tint.map_or_else(
          || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
          gpui::argb_to_hsla,
@@ -483,7 +488,7 @@ pub mod buttons {
          cell = push_div(cell, label);
       }
       // The id is never 0, so the data pointer is never null.
-      modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
+      modal::listen_mouse_down(&mut cell, button.id as *mut u8, press);
       Some(cell)
    }
 

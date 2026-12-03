@@ -67,6 +67,7 @@ pub use platform::{
    Glyph,
    Here,
    Holding,
+   Hover,
    IconSpec,
    Look,
    LookError,
@@ -559,6 +560,13 @@ pub fn wasm_action_visible(action: u64, message: &str) -> bool {
 #[must_use]
 pub fn wasm_hidden_message_items(message: &str) -> Vec<String> {
    wasm::actions::hidden_items(message)
+}
+
+/// What wasm plugins put in the hover bar of `message`, the message's JSON.
+/// Blocks on each plugin in turn.
+#[must_use]
+pub fn wasm_hover(message: &str) -> Hover {
+   wasm::actions::hover(message)
 }
 
 /// What a wasm plugin puts in the message box for a press on custom emoji
