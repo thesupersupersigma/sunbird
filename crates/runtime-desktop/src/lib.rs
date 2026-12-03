@@ -13,6 +13,7 @@ mod call_idle;
 mod channels;
 mod chat_menu;
 mod client_commands;
+mod collapse;
 mod commands;
 mod composer;
 mod config;
@@ -1450,7 +1451,9 @@ impl Platform for Desktop {
 /// Forgets what was drawn at `decoration` for `id`, or for every item.
 fn redecorate(decoration: Decoration, id: Option<u64>) {
    match decoration {
-      Decoration::MessageContent | Decoration::MessageHeader => accessories::redecorate(id),
+      Decoration::MessageContent | Decoration::MessageHeader | Decoration::CollapseMessages => {
+         accessories::redecorate(id);
+      },
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},
       Decoration::GrayscaleMedia | Decoration::GrayscaleAttachments => grayscale::redecorate(id),

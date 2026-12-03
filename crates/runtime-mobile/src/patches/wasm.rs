@@ -139,7 +139,8 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       | Decoration::ChannelEnd
       | Decoration::ServerTooltip
       | Decoration::GrayscaleMedia
-      | Decoration::GrayscaleAttachments => None,
+      | Decoration::GrayscaleAttachments
+      | Decoration::CollapseMessages => None,
    }
 }
 

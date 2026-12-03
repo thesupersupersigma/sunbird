@@ -198,5 +198,11 @@ names! {
       /// Each piece's text is the id of an attachment on the message to draw gray until hovered,
       /// on Windows Desktop. The id is the message's.
       GrayscaleAttachments = "grayscale-attachments",
+      /// Folds a run of messages into one row that opens on click, on Desktop. The id is the
+      /// message's. Answer with no pieces to leave a message alone, else the first piece's text
+      /// names the run by its first message's id. That first message also gives the row's text
+      /// while folded as the second piece and, optionally, while open as the third. The host
+      /// keeps each run folded until its row is clicked.
+      CollapseMessages = "collapse-messages",
    }
 }

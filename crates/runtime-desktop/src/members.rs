@@ -94,7 +94,8 @@ impl Place {
          | Decoration::ServerTooltip
          | Decoration::ProfileSection
          | Decoration::GrayscaleMedia
-         | Decoration::GrayscaleAttachments => None,
+         | Decoration::GrayscaleAttachments
+         | Decoration::CollapseMessages => None,
       }
    }
 

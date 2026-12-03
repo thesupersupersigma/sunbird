@@ -3,6 +3,7 @@ mod markdown;
 use std::{
    cell::RefCell,
    collections::{
+      BTreeSet,
       HashMap,
       HashSet,
    },
@@ -129,6 +130,14 @@ struct Options {
    )]
    delete_style:         DeleteStyle,
    #[setting(
+      key = "collapseDeleted",
+      title = "Collapse deleted messages",
+      description = "Fold runs of deleted messages into one row that opens on click, like blocked \
+                     messages. Desktop only",
+      default = false
+   )]
+   collapse_deleted:     bool,
+   #[setting(
       key = "logEdits",
       title = "Log edits",
       description = "Record earlier versions of edited messages",
@@ -227,6 +236,7 @@ enum Hook {
    HistoryPage,
    GrayMedia,
    GrayFiles,
+   Collapse,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -246,6 +256,10 @@ const SAVED: &str = "history:";
 const SAVED_LIMIT: usize = 512;
 const SAVED_CHARS: usize = 1_000_000;
 const DAY: u64 = 86_400_000;
+/// Message ids kept per channel and channels kept, to find runs of deleted
+/// messages.
+const ORDER_LIMIT: usize = 2048;
+const ORDER_CHANNELS: usize = 32;
 
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct AttachmentData {
@@ -320,6 +334,7 @@ thread_local! {
    /// Gray media in deleted messages and on removed attachments, where the
    /// host draws them (none on older hosts).
    static GRAY: RefCell<Vec<Decorator>> = const { RefCell::new(Vec::new()) };
+   static COLLAPSE: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static HIDING: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static HOVER_ONLY: RefCell<Option<Mounted>> = const { RefCell::new(None) };
@@ -354,6 +369,9 @@ struct State {
    /// Deleted messages whose highlight was toggled off, until restart as in
    /// Vencord.
    plain:   HashSet<u64>,
+   /// Every message id seen per channel, logged or not, so a run of deleted
+   /// messages ends at the first one still there.
+   order:   HashMap<u64, BTreeSet<u64>>,
 }
 
 impl State {
@@ -380,8 +398,76 @@ impl State {
          account: None,
          skipped: HashSet::new(),
          plain:   HashSet::new(),
+         order:   HashMap::new(),
       }
    }
+
+   fn note(&mut self, channel: u64, id: u64) {
+      if !self.order.contains_key(&channel)
+         && self.order.len() >= ORDER_CHANNELS
+         && let Some(stale) = self
+            .order
+            .iter()
+            .min_by_key(|(_, ids)| ids.last().copied())
+            .map(|(channel, _)| *channel)
+      {
+         self.order.remove(&stale);
+      }
+      let ids = self.order.entry(channel).or_default();
+      ids.insert(id);
+      while ids.len() > ORDER_LIMIT {
+         ids.pop_first();
+      }
+   }
+
+   fn is_deleted(&self, id: u64) -> bool {
+      self
+         .seen
+         .get(&id)
+         .is_some_and(|entry| entry.deleted_at.is_some())
+   }
+
+   /// The run of deleted messages `id` is in: its first message and length.
+   fn run(&self, id: u64) -> Option<(u64, usize)> {
+      let channel = self.seen.get(&id)?.channel?;
+      run_in(self.order.get(&channel)?, id, |id| self.is_deleted(id))
+   }
+}
+
+/// The run of consecutive `deleted` ids in `ids` holding `id`, as its first id
+/// and length.
+fn run_in(ids: &BTreeSet<u64>, id: u64, deleted: impl Fn(u64) -> bool) -> Option<(u64, usize)> {
+   if !ids.contains(&id) || !deleted(id) {
+      return None;
+   }
+   let first = ids
+      .range(..id)
+      .rev()
+      .take_while(|&&id| deleted(id))
+      .last()
+      .copied()
+      .unwrap_or(id);
+   let count = ids.range(first..).take_while(|&&id| deleted(id)).count();
+   Some((first, count))
+}
+
+/// Asks again where every message's run starts, since a delete or a page of
+/// history can join or split runs.
+fn refold() {
+   COLLAPSE.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
+         decorator.invalidate(None);
+      }
+   });
+}
+
+/// Folds runs of deleted messages while `on`. Hosts without the decoration
+/// leave them as they are.
+fn set_collapse(on: bool) {
+   let decorator = on
+      .then(|| decorate(Hook::Collapse.into(), Decoration::CollapseMessages.name(), 0).ok())
+      .flatten();
+   COLLAPSE.set(decorator);
 }
 
 fn is_desktop() -> bool {
@@ -929,6 +1015,7 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       return false;
    };
    if changed {
+      refold();
       DELETED.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(id));
@@ -986,6 +1073,7 @@ fn clear_saved() {
       }
       ids
    });
+   refold();
    for id in &ids {
       HISTORY.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
@@ -1113,6 +1201,35 @@ fn invalidate(id: u64) {
    invalidate_gray(id);
 }
 
+/// The collapse decoration's pieces: the run's first message id, then that
+/// message's folded and open labels.
+fn collapse_pieces(id: Snowflake) -> Option<Rendered> {
+   let (first, count) = STATE.with_borrow(|state| state.run(id))?;
+   let mut pieces = vec![first.to_string()];
+   if first == id {
+      let label = if count == 1 {
+         "1 deleted message".to_owned()
+      } else {
+         format!("{count} deleted messages")
+      };
+      pieces.push(format!("{label} · Show"));
+      pieces.push(format!("{label} · Hide"));
+   }
+   Some(Rendered {
+      pieces: pieces
+         .into_iter()
+         .map(|text| {
+            Piece {
+               text,
+               color: None,
+               icons: Vec::new(),
+            }
+         })
+         .collect(),
+      tint:   None,
+   })
+}
+
 /// What the grayscale decorations read: one piece per id.
 fn gray(ids: Vec<u64>) -> Rendered {
    Rendered {
@@ -1202,6 +1319,7 @@ fn clear_entry(id: u64, message: Option<&Message>) -> bool {
    };
    invalidate(id);
    if entry.deleted_at.is_some() {
+      refold();
       let Some(channel) = entry.channel.or_else(|| message?.channel()) else {
          return true;
       };
@@ -1487,6 +1605,7 @@ impl Plugin for MessageLogger {
          .filter_map(|(tag, place)| decorate(tag.into(), place.name(), 0).ok())
          .collect(),
       );
+      set_collapse(options.collapse_deleted);
       let action = |tag: Hook, label: &str, icon: &str, danger: bool| {
          add_message_action(tag.into(), &MessageAction {
             row:         Choice {
@@ -1577,6 +1696,9 @@ impl Plugin for MessageLogger {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
+            if let (Some(id), Some(channel)) = (message.id(), message.channel()) {
+               STATE.with_borrow_mut(|state| state.note(channel, id));
+            }
             if message.id().is_some() && message.content().is_some() && logged(&message) {
                remember(&message);
             }
@@ -1815,18 +1937,30 @@ impl Plugin for MessageLogger {
                background: overlay.then_some(OVERLAY),
             })
          },
-         // Vencord grays deleted media while the highlight shows, and removed
-         // attachments always.
-         Hook::GrayMedia => {
-            marked.then(|| gray(vec![id]))
-         },
-         Hook::GrayFiles => (!entry.readded.is_empty()).then(|| gray(entry.readded)),
          _ => None,
       }
    }
 
    /// For loaders without styled decorations: the same lines as plain text.
    fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
+      // These read one piece per id or label, so they skip the styled lines.
+      match tag {
+         Hook::Collapse => return collapse_pieces(id),
+         Hook::GrayMedia | Hook::GrayFiles => {
+            bind(current_user());
+            let entry = STATE.with_borrow(|state| state.seen.get(&id).cloned())?;
+            // Vencord grays deleted media while the highlight shows, and removed
+            // attachments always.
+            return if matches!(tag, Hook::GrayMedia) {
+               (entry.deleted_at.is_some()
+                  && !STATE.with_borrow(|state| state.plain.contains(&id)))
+               .then(|| gray(vec![id]))
+            } else {
+               (!entry.readded.is_empty()).then(|| gray(entry.readded))
+            };
+         },
+         _ => {},
+      }
       let styled = Self::render_styled(tag, id)?;
       let color = styled.pieces.iter().find_map(|piece| piece.color);
       Some(Rendered {
@@ -1891,9 +2025,17 @@ impl Plugin for MessageLogger {
             })?;
             let kept = deleted_in(channel_id, &page, &query_pairs(&request));
             let mut filled = false;
+            STATE.with_borrow_mut(|state| {
+               for item in page.iter().chain(&kept) {
+                  if let Some(id) = item.get("id").and_then(|id| id.unsigned()) {
+                     state.note(channel_id, id);
+                  }
+               }
+            });
             for item in page.iter().chain(&kept) {
                filled |= fill_reply(item);
             }
+            refold();
             if kept.is_empty() && !filled {
                return None;
             }
@@ -2076,6 +2218,7 @@ impl Plugin for MessageLogger {
                });
             }
          },
+         OptionsKey::CollapseDeleted => set_collapse(Options::load().collapse_deleted),
          _ => {},
       }
    }
@@ -2118,6 +2261,19 @@ fn define_settings() {
                },
             ],
             default: "text".to_owned(),
+         }),
+      },
+      Spec {
+         key:         "collapseDeleted".to_owned(),
+         title:       "Collapse deleted messages".to_owned(),
+         description: Some(
+            "Fold runs of deleted messages into one row that opens on click, like blocked \
+             messages. Desktop only"
+               .to_owned(),
+         ),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
          }),
       },
       Spec {
@@ -2214,3 +2370,4 @@ fn define_settings() {
       },
    ]);
 }
+

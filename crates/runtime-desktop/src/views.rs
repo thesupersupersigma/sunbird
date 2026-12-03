@@ -275,7 +275,7 @@ fn row(pieces: &[Piece]) -> Option<Vec<RawAnyElement>> {
 }
 
 /// `element` inside a `display: none` holder, so it lays out at no size.
-fn hide(mut element: RawAnyElement) -> RawAnyElement {
+pub fn hide(mut element: RawAnyElement) -> RawAnyElement {
    let Some(mut holder) = gpui::raw_div() else {
       return element;
    };

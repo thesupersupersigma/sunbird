@@ -179,6 +179,9 @@ pub enum Decoration {
    /// Draws the attachments whose ids the pieces name gray until hovered, by
    /// message id.
    GrayscaleAttachments,
+   /// Folds a run of messages into one summary row, by message id. Desktop
+   /// only.
+   CollapseMessages,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
