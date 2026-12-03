@@ -1391,16 +1391,17 @@ impl Plugin for MessageLogger {
             Verdict::Keep
          },
          Hook::Delete => {
-            let Some(message) = payload.message() else {
-               return Verdict::Keep;
-            };
-            let Some(id) = message.id() else {
+            // `payload.message()` is only for MESSAGE_CREATE and MESSAGE_UPDATE.
+            let deleted = payload.json();
+            let Some(id) = deleted.get("id").and_then(|id| id.unsigned()) else {
                return Verdict::Keep;
             };
             if !Options::load().keep_deleted {
                return Verdict::Keep;
             }
-            if mark_deleted(id, message.channel(), message.guild()) {
+            let channel = deleted.get("channel_id").and_then(|id| id.unsigned());
+            let guild = deleted.get("guild_id").and_then(|id| id.unsigned());
+            if mark_deleted(id, channel, guild) {
                save();
             }
             if is_deleted(id) {
