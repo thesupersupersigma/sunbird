@@ -627,6 +627,16 @@ pub const LOCATORS: &[Locator] = &[
             .map(|func| format!("{func:#x}"))
       },
    },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "chat menus",
+      families: DESKTOP,
+      run:      |ix| {
+         menu::message_context_menu(ix)
+            .and_then(|menu| menu::chat_menus(ix, &menu.layout))
+            .map(|menus| format!("{menus:x?}"))
+      },
+   },
    Locator {
       name:     "menu submenu",
       families: DESKTOP,
@@ -2000,6 +2010,19 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
       .map_err(|err| format!("{func:#x}: {err}"))
 }
 
+/// Where the first stack-passed argument sits above the entry stack pointer.
+#[must_use]
+pub const fn first_stack_arg(isa: crate::index::Isa) -> isize {
+   match isa {
+      // Win64 callers reserve 32 bytes of home space under the stack arguments.
+      #[cfg(desktop_locators)]
+      crate::index::Isa::X86_64 { win64: true } => 0x28,
+      #[cfg(desktop_locators)]
+      crate::index::Isa::X86_64 { win64: false } => 8,
+      crate::index::Isa::Aarch64 | crate::index::Isa::Thumb2 => 0,
+   }
+}
+
 /// How many integer arguments `func` takes, from the highest incoming stack
 /// slot it reads.
 ///
@@ -2009,14 +2032,7 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
 pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    const MOST: isize = 32;
    let regs = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
-   // Win64 callers reserve 32 bytes of home space under the stack arguments.
-   let first: isize = match ix.isa {
-      #[cfg(desktop_locators)]
-      crate::index::Isa::X86_64 { win64: true } => 0x28,
-      #[cfg(desktop_locators)]
-      crate::index::Isa::X86_64 { win64: false } => 8,
-      crate::index::Isa::Aarch64 | crate::index::Isa::Thumb2 => 0,
-   };
+   let first = first_stack_arg(ix.isa);
    let width = isize::try_from(ix.image.pointer_width).ok()?;
    let mut highest = None::<isize>;
    crate::index::flow::walk(ix.isa, &func.steps(), |_, step, vals| {
