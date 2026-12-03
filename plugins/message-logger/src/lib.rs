@@ -176,6 +176,8 @@ enum Hook {
    Clear,
    Highlight,
    Parent,
+   GrayMedia,
+   GrayFiles,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -257,6 +259,9 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   /// Gray media in deleted messages and on removed attachments, where the
+   /// host draws them (none on older hosts).
+   static GRAY: RefCell<Vec<Decorator>> = const { RefCell::new(Vec::new()) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static PARENTS: RefCell<HashMap<u64, Parent>> = RefCell::new(HashMap::new());
 }
@@ -774,6 +779,7 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
             decorator.invalidate(Some(id));
          }
       });
+      invalidate_gray(id);
       let has_changes = STATE.with_borrow(|state| {
          state
             .seen
@@ -836,6 +842,7 @@ fn clear_saved() {
             decorator.invalidate(Some(*id));
          }
       });
+      invalidate_gray(*id);
    }
    // `storage::delete` reports no disk failure, and `set` does.
    if let Some(account) = STATE.with_borrow(|state| state.account)
@@ -948,6 +955,32 @@ fn invalidate(id: u64) {
          }
       });
    }
+   invalidate_gray(id);
+}
+
+/// What the grayscale decorations read: one piece per id.
+fn gray(ids: Vec<u64>) -> Rendered {
+   Rendered {
+      pieces: ids
+         .into_iter()
+         .map(|id| {
+            Piece {
+               text:  id.to_string(),
+               color: None,
+               icons: Vec::new(),
+            }
+         })
+         .collect(),
+      tint:   None,
+   }
+}
+
+fn invalidate_gray(id: u64) {
+   GRAY.with_borrow(|gray| {
+      for decorator in gray {
+         decorator.invalidate(Some(id));
+      }
+   });
 }
 
 /// Vencord's "Clear Message History": a deleted message leaves the chat for
@@ -1062,6 +1095,15 @@ impl Plugin for MessageLogger {
       let deleted = decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?;
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
+      GRAY.set(
+         [
+            (Hook::GrayMedia, Decoration::GrayscaleMedia),
+            (Hook::GrayFiles, Decoration::GrayscaleAttachments),
+         ]
+         .into_iter()
+         .filter_map(|(tag, place)| decorate(tag.into(), place.name(), 0).ok())
+         .collect(),
+      );
       let action = |tag: Hook, label: &str, icon: &str, danger: bool| {
          add_message_action(tag.into(), &MessageAction {
             row:         Choice {
@@ -1242,6 +1284,7 @@ impl Plugin for MessageLogger {
                      decorator.invalidate(Some(id));
                   }
                });
+               invalidate_gray(id);
             }
             if changed {
                save();
@@ -1347,6 +1390,13 @@ impl Plugin for MessageLogger {
                tint:   Some(RED),
             })
          },
+         // Vencord grays deleted media while the highlight shows, and removed
+         // attachments always.
+         Hook::GrayMedia => {
+            (entry.deleted_at.is_some() && !STATE.with_borrow(|state| state.plain.contains(&id)))
+               .then(|| gray(vec![id]))
+         },
+         Hook::GrayFiles => (!entry.readded.is_empty()).then(|| gray(entry.readded)),
          _ => None,
       }
    }
