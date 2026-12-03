@@ -38,6 +38,8 @@ pub mod header;
 #[cfg(desktop_locators)]
 pub mod http;
 #[cfg(desktop_locators)]
+pub mod hover_bar;
+#[cfg(desktop_locators)]
 pub mod image;
 #[cfg(desktop_locators)]
 pub mod macos;
@@ -609,6 +611,19 @@ pub const LOCATORS: &[Locator] = &[
                found.stream_mid, found.stream_high
             ))
          })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "hover bar",
+      families: DESKTOP,
+      // Plugin hover buttons are only turned on for Windows.
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Pe {
+            hover_bar::hover_bar(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("not a Windows build".to_owned())
+         }
       },
    },
    #[cfg(desktop_locators)]

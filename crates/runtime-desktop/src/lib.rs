@@ -34,6 +34,8 @@ mod gpui_theme;
 mod headers;
 mod health;
 mod holds;
+#[cfg(windows)]
+mod hover_bar;
 mod icons;
 mod js;
 mod located;
@@ -382,6 +384,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   #[cfg(windows)]
+   feature("hover_bar", || hover_bar::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
       views::install(&ix);
@@ -1369,6 +1373,16 @@ impl Platform for Desktop {
 
    fn action_removed(&self, action: &WasmAction) {
       context_menu::wasm_removed(action.id);
+   }
+
+   fn hover_bar(&self, on: bool) -> Result<(), UiRefusal> {
+      #[cfg(windows)]
+      return hover_bar::enable(on);
+      #[cfg(not(windows))]
+      {
+         let _ = on;
+         Err(UiRefusal::NotOnThisPlatform)
+      }
    }
 
    fn decorator_added(&self, decorator: &WasmDecorator) {

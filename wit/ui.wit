@@ -269,6 +269,16 @@ interface ui {
    notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
    copy: func(text: string);
    open-url: func(url: string) -> result<_, ui-error>;
+
+   /// A button in the message hover bar, ahead of Discord's own: `row.icon` with `row.label` as
+   /// its tooltip, pressed through `ui-handler.on-message-action`. `conditional` asks
+   /// `ui-handler.action-visible` as each bar is drawn, and `children` is `invalid`. Windows
+   /// Desktop only, as phones have no hover bar.
+   add-hover-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   /// Leaves Discord's own buttons and quick reactions out of the hover bar of each message
+   /// `ui-handler.action-visible` answers true for with `tag`, until dropped. Windows Desktop
+   /// only.
+   hide-hover-buttons: func(tag: u32) -> result<mounted, ui-error>;
 }
 
 interface ui-handler {
@@ -290,7 +300,8 @@ interface ui-handler {
    /// Runs off Discord's UI threads but blocks a drawing worker, so it answers from what the plugin
    /// already knows and calls `decorator.invalidate` once it learns more.
    render: func(tag: u32, id: snowflake) -> option<rendered>;
-   /// Whether `conditional` action `tag` shows for `message`, asked as its menu opens.
+   /// Whether `conditional` action `tag` shows for `message`, asked as its menu or hover bar
+   /// opens, or whether `hide-hover-buttons` `tag` applies to it.
    action-visible: func(tag: u32, message: borrow<message>) -> bool;
    /// `child` is the index of the submenu row pressed, if one was.
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);

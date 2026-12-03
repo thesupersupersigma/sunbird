@@ -45,6 +45,8 @@ struct Registration {
    action:  WasmAction,
    session: Weak<Session>,
    tag:     u32,
+   /// A hover bar button rather than a menu row.
+   hover:   bool,
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
@@ -54,8 +56,15 @@ pub struct Action(WasmAction);
 
 impl Drop for Action {
    fn drop(&mut self) {
-      lock(&REGISTRATIONS).retain(|registration| registration.action.id != self.0.id);
-      if let Some(platform) = crate::platform() {
+      let mut registrations = lock(&REGISTRATIONS);
+      let hover = registrations
+         .iter()
+         .any(|registration| registration.action.id == self.0.id && registration.hover);
+      registrations.retain(|registration| registration.action.id != self.0.id);
+      drop(registrations);
+      if hover {
+         let _ = hover_user(false);
+      } else if let Some(platform) = crate::platform() {
          platform.action_removed(&self.0);
       }
    }
@@ -92,9 +101,49 @@ impl Guest {
       tag: u32,
       action: ui::MessageAction,
    ) -> Result<Resource<Action>, ui::UiError> {
-      static NEXT: AtomicU64 = AtomicU64::new(1);
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      let action = WasmAction {
+      let action = self.wasm_action(action)?;
+      let resource = self
+         .table
+         .push(Action(action.clone()))
+         .map_err(|_| ui::UiError::Failed)?;
+      lock(&REGISTRATIONS).push(Registration {
+         action: action.clone(),
+         session: self.session.clone(),
+         tag,
+         hover: false,
+      });
+      platform.action_added(&action);
+      Ok(resource)
+   }
+
+   /// A button in the message hover bar, which has no submenus.
+   pub(crate) fn add_hover(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      if !action.children.is_empty() {
+         return Err(ui::UiError::Invalid);
+      }
+      let action = self.wasm_action(action)?;
+      hover_user(true).map_err(refusal)?;
+      let Ok(resource) = self.table.push(Action(action.clone())) else {
+         let _ = hover_user(false);
+         return Err(ui::UiError::Failed);
+      };
+      lock(&REGISTRATIONS).push(Registration {
+         action,
+         session: self.session.clone(),
+         tag,
+         hover: true,
+      });
+      Ok(resource)
+   }
+
+   fn wasm_action(&self, action: ui::MessageAction) -> Result<WasmAction, ui::UiError> {
+      static NEXT: AtomicU64 = AtomicU64::new(1);
+      Ok(WasmAction {
          id:          NEXT.fetch_add(1, Ordering::Relaxed),
          plugin:      self.plugin.name.clone(),
          row:         self.choice(action.row)?,
@@ -105,18 +154,7 @@ impl Guest {
             .into_iter()
             .map(|child| self.choice(child))
             .collect::<Result<_, _>>()?,
-      };
-      let resource = self
-         .table
-         .push(Action(action.clone()))
-         .map_err(|_| ui::UiError::Failed)?;
-      lock(&REGISTRATIONS).push(Registration {
-         action: action.clone(),
-         session: self.session.clone(),
-         tag,
-      });
-      platform.action_added(&action);
-      Ok(resource)
+      })
    }
 
    pub(crate) fn choices(&self, options: Vec<ui::Choice>) -> Result<Vec<ChoiceSpec>, ui::UiError> {
@@ -266,19 +304,115 @@ pub fn visible(id: u64, message: &str) -> bool {
       return false;
    };
    let lease = lease_of(message);
-   let root = lease.root();
-   let shown = session.blocking(async |accessor, exports| {
-      let Some(handler) = exports.ui.as_ref() else {
-         return Ok(false);
-      };
-      let message = accessor.with(|mut access| access.get().table.push(root))?;
-      let borrowed = Resource::new_borrow(message.rep());
-      let shown = handler.call_action_visible(accessor, tag, borrowed).await;
-      accessor.with(|mut access| access.get().table.delete(message))?;
-      shown
-   });
+   let shown = asks_visible(&session, tag, &lease);
    lease.end();
-   shown.unwrap_or(false)
+   shown
+}
+
+/// `action-visible` for `tag` on the message `lease` holds.
+fn asks_visible(session: &Arc<Session>, tag: u32, lease: &Lease) -> bool {
+   let root = lease.root();
+   session
+      .blocking(async |accessor, exports| {
+         let Some(handler) = exports.ui.as_ref() else {
+            return Ok(false);
+         };
+         let message = accessor.with(|mut access| access.get().table.push(root))?;
+         let borrowed = Resource::new_borrow(message.rep());
+         let shown = handler.call_action_visible(accessor, tag, borrowed).await;
+         accessor.with(|mut access| access.get().table.delete(message))?;
+         shown
+      })
+      .unwrap_or(false)
+}
+
+/// Plugins leaving Discord's hover bar buttons out where their tag's
+/// `action-visible` says so.
+struct Hider {
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+static HIDERS: Mutex<Vec<Hider>> = Mutex::new(Vec::new());
+/// Hover bar buttons and hiders, the platform's part of the bar on while any
+/// is.
+static HOVER_USERS: Mutex<usize> = Mutex::new(0);
+
+/// Counts one more or one fewer user of the hover bar, holding the count
+/// while it turns the platform's part on or off, like [`add_tap`].
+fn hover_user(on: bool) -> Result<(), crate::UiRefusal> {
+   let platform = crate::platform().ok_or(crate::UiRefusal::NotOnThisPlatform)?;
+   let mut users = lock(&HOVER_USERS);
+   if on {
+      if *users == 0 {
+         platform.hover_bar(true)?;
+      }
+      *users += 1;
+   } else {
+      *users = users.saturating_sub(1);
+      if *users == 0 {
+         let _ = platform.hover_bar(false);
+      }
+   }
+   drop(users);
+   Ok(())
+}
+
+pub(crate) fn add_hider(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
+   hover_user(true).map_err(refusal)?;
+   lock(&HIDERS).push(Hider { id, session, tag });
+   Ok(())
+}
+
+pub(crate) fn remove_hider(id: u64) {
+   let mut hiders = lock(&HIDERS);
+   let before = hiders.len();
+   hiders.retain(|hider| hider.id != id);
+   let gone = hiders.len() != before;
+   drop(hiders);
+   if gone {
+      let _ = hover_user(false);
+   }
+}
+
+/// What the plugins put in the hover bar of `message`, asking each in turn.
+#[must_use]
+pub fn hover(message: &str) -> crate::Hover {
+   let hiders = lock(&HIDERS)
+      .iter()
+      .map(|hider| (hider.session.clone(), hider.tag))
+      .collect::<Vec<_>>();
+   let mut buttons = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.hover)
+      .map(|registration| {
+         (
+            registration.action.clone(),
+            registration.session.clone(),
+            registration.tag,
+         )
+      })
+      .collect::<Vec<_>>();
+   buttons.sort_by_key(|(action, ..)| (action.priority, action.id));
+   let lease = lease_of(message);
+   let asks = |session: &Weak<Session>, tag| {
+      session
+         .upgrade()
+         .is_some_and(|session| asks_visible(&session, tag, &lease))
+   };
+   let hover = crate::Hover {
+      hide:    hiders.iter().any(|(session, tag)| asks(session, *tag)),
+      buttons: buttons
+         .into_iter()
+         .filter(|(action, session, tag)| {
+            session.strong_count() > 0 && (!action.conditional || asks(session, *tag))
+         })
+         .map(|(action, ..)| action)
+         .collect(),
+   };
+   lease.end();
+   hover
 }
 
 pub fn press(id: u64, child: Option<u32>, message: &str) {

@@ -394,6 +394,15 @@ pub struct WasmAction {
    pub children:    Vec<ChoiceSpec>,
 }
 
+/// What wasm plugins put in a message's hover bar.
+#[derive(Clone, Debug, Default)]
+pub struct Hover {
+   /// Discord's own buttons are left out.
+   pub hide:    bool,
+   /// The plugin buttons that show on it, by priority.
+   pub buttons: Vec<WasmAction>,
+}
+
 /// Why a theme or font change did not happen.
 #[derive(Clone, Debug)]
 pub enum LookError {
@@ -736,6 +745,12 @@ pub trait Platform: Sync {
    fn action_added(&self, _action: &WasmAction) {}
 
    fn action_removed(&self, _action: &WasmAction) {}
+
+   /// Turns wasm plugins' part of the message hover bar on or off. On, each bar drawn asks
+   /// [`crate::wasm_hover`].
+   fn hover_bar(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 
