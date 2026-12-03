@@ -65,10 +65,12 @@ use sunbird::plugin::{
       Choice,
       Decorator,
       MessageAction,
+      Mounted,
       Piece,
       Rendered,
       add_message_action,
       decorate,
+      hide_message_items,
       toast,
    },
 };
@@ -76,6 +78,7 @@ use sunbird_sdk::{
    Api,
    Decoration,
    Event,
+   MessageItem,
 };
 
 #[derive(sunbird_sdk::Settings)]
@@ -176,6 +179,7 @@ enum Hook {
    Clear,
    Highlight,
    Parent,
+   Items,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -258,6 +262,7 @@ thread_local! {
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static HIDING: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static PARENTS: RefCell<HashMap<u64, Parent>> = RefCell::new(HashMap::new());
 }
 
@@ -1083,6 +1088,9 @@ impl Plugin for MessageLogger {
          )?,
          action(Hook::Clear, "Clear Message History", "PaperClock", true)?,
       ]);
+      // Phones and Desktop builds whose menu items aren't found refuse it, and
+      // the rows only stay there.
+      HIDING.set(hide_message_items(Hook::Items.into()).ok());
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
          method:   Some(Method::Get),
@@ -1455,6 +1463,35 @@ impl Plugin for MessageLogger {
             }
          })
       })
+   }
+
+   fn hidden_message_items(tag: Hook, message: &Message) -> Vec<String> {
+      /// Vencord's rows that do nothing on a deleted message.
+      const USELESS: [MessageItem; 10] = [
+         MessageItem::Edit,
+         MessageItem::Reply,
+         MessageItem::Forward,
+         MessageItem::Thread,
+         MessageItem::Pin,
+         MessageItem::Delete,
+         MessageItem::MarkUnread,
+         MessageItem::Apps,
+         MessageItem::Bookmark,
+         MessageItem::Reminder,
+      ];
+      let deleted = tag == Hook::Items
+         && message.id().is_some_and(|id| {
+            STATE.with_borrow(|state| {
+               state
+                  .seen
+                  .get(&id)
+                  .is_some_and(|entry| entry.deleted_at.is_some())
+            })
+         });
+      if !deleted {
+         return Vec::new();
+      }
+      USELESS.iter().map(|item| item.name().to_owned()).collect()
    }
 
    async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
