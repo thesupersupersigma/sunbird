@@ -171,10 +171,7 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
       return Some(RenderedAccessory {
          priority,
          text,
-         color: None,
-         tint: None,
-         icons: Vec::new(),
-         end: false,
+         ..RenderedAccessory::default()
       });
    }
    if let Some(obj) = value.as_object() {
@@ -203,7 +200,7 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          color,
          tint,
          icons,
-         end: false,
+         ..RenderedAccessory::default()
       });
    }
    None

@@ -236,6 +236,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
             color: None,
             tint:  None,
             icons: Vec::new(),
+            spans: Vec::new(),
          });
       }
       if let Some(object) = value.as_object() {
@@ -268,6 +269,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                .filter_map(|icon| icon.get::<_, Option<String>>("uri").ok().flatten())
                .filter(|uri| image_allowed(ctx, plugin, uri))
                .collect(),
+            spans: Vec::new(),
          });
       }
       Some(Rendered {
@@ -275,6 +277,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
          color: None,
          tint:  None,
          icons: Vec::new(),
+         spans: Vec::new(),
       })
    });
    Outcome::Text(rendered)

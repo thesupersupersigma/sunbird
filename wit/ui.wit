@@ -301,6 +301,42 @@ interface ui {
    /// `ui-handler.action-visible` answers true for with `tag`, until dropped. Windows Desktop
    /// only.
    hide-hover-buttons: func(tag: u32) -> result<mounted, ui-error>;
+   /// How a styled piece's text is drawn where the client can: Desktop draws no strikethrough
+   /// and phones no monospace.
+   flags piece-style {
+      bold,
+      italic,
+      monospace,
+      strikethrough,
+   }
+
+   /// A piece of a styled decoration. `background` fills behind its text, and without `color`
+   /// the text is the theme's, dimmed.
+   record styled-piece {
+      text: string,
+      color: option<argb>,
+      background: option<argb>,
+      style: piece-style,
+   }
+
+   /// What a `message-styled` decorator draws for one message: `pieces` as lines under its
+   /// content, broken at `\n`. `text-color` recolors the message's author and text and
+   /// `background` fills behind its whole row, neither with the accent bar and wash `tint` draws.
+   /// Phones draw no row background.
+   record styled-rendered {
+      pieces: list<styled-piece>,
+      text-color: option<argb>,
+      background: option<argb>,
+   }
+}
+
+/// Answers decorators made with the `message-styled` name, in place of `ui-handler.render`.
+interface styled-handler {
+   use types.{snowflake};
+   use ui.{styled-rendered};
+
+   /// Runs where `ui-handler.render` does, under the same rules.
+   render-styled: func(tag: u32, id: snowflake) -> option<styled-rendered>;
 }
 
 interface ui-handler {

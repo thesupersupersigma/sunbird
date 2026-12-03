@@ -48,6 +48,9 @@ pub struct StyleOffsets {
    pub font_family:     usize,
    /// `Option<FontWeight>`, which builds from before it may not print.
    pub font_weight:     Option<usize>,
+   /// `Option<FontStyle>`, one byte, where the build's `Debug` prints it.
+   #[serde(default)]
+   pub font_style:      Option<usize>,
    pub text_color:      usize,
    pub white_space:     usize,
    pub flex_shrink:     usize,
@@ -599,6 +602,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       line_height: get("text.line_height")?,
       font_family: get("text.font_family")?,
       font_weight: fields.get("text.font_weight").copied(),
+      font_style: fields.get("text.font_style").copied(),
       text_color: get("text.color")?,
       white_space: get("text.white_space")?,
       flex_shrink: get("flex_shrink")?,
@@ -635,6 +639,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       (style.line_height, 8),
       (style.font_family, 24),
       (style.font_weight.unwrap_or_default(), 8),
+      (style.font_style.unwrap_or_default(), 1),
       (style.text_color, 20),
       (style.white_space, 1),
       (style.flex_shrink, 8),

@@ -86,6 +86,7 @@ pub use platform::{
    Picker,
    ProgressSpec,
    Piece,
+   PieceStyle,
    Space,
    TextStyle,
    ThemeInfo,

@@ -21,11 +21,17 @@ use phoenix_runtime::{
    Decoration,
    IconSpec,
    MountSlot,
+   Piece,
    UiRefusal,
    WasmAction,
    WasmDecorator,
    WasmTab,
 };
+use phoenix_ui_mobile::{
+   Prop,
+   prop,
+};
+use phoenix_wire::Value;
 
 use crate::patches::{
    Contribution,
@@ -321,11 +327,32 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
          Rendered {
             text:  rendered.text(),
             color: rendered.color().map(i64::from),
-            tint:  rendered.tint.map(i64::from),
+            // Phones' tint already colors only the author and text.
+            tint:  rendered.tint.or(rendered.text_color).map(i64::from),
             icons: rendered.icons().filter_map(|icon| icon.uri.clone()).collect(),
+            spans: if rendered.styled { spans(&rendered.pieces) } else { Vec::new() },
          }
       });
    Some(Outcome::Text(rendered))
+}
+
+/// A styled decorator's pieces as a text's `spans`, each with its color and
+/// background. Bold, italic, monospace and strikethrough are left out until
+/// the span fields' wire types are read off a device.
+fn spans(pieces: &[Piece]) -> Vec<Value> {
+   pieces
+      .iter()
+      .map(|piece| {
+         let mut span = vec![(Prop::TEXT.key(), Value::Str(piece.text.clone()))];
+         if let Some(color) = piece.color {
+            span.push((Prop::COLOR.key(), Value::I64(color.into())));
+         }
+         if let Some(background) = piece.background {
+            span.push((prop!("bg").key(), Value::I64(background.into())));
+         }
+         Value::Obj(span)
+      })
+      .collect()
 }
 
 /// Whether the wasm action behind `contribution` shows for `message`, or

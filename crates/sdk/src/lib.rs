@@ -189,5 +189,8 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// Lines under a message's content with their own looks, and the message's text color
+      /// and row background, answered by `render_styled`. The id is the message's.
+      MessageStyled = "message-styled",
    }
 }

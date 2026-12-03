@@ -411,6 +411,24 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "styled-handler",
+         grant:   None,
+         methods: &["render_styled"],
+         items:   quote! {
+            /// What a `message-styled` decorator draws for message `id`.
+            fn render_styled(_tag: Tag, _id: u64) -> Option<#imports::ui::StyledRendered> {
+               None
+            }
+         },
+         forward: quote! {
+            impl #handlers::styled_handler::Guest for SunbirdExports {
+               fn render_styled(tag: u32, id: u64) -> Option<#imports::ui::StyledRendered> {
+                  <#ty as Plugin>::render_styled(Tag::try_from(tag).ok()?, id)
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

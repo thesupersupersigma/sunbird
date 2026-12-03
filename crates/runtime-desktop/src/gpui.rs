@@ -1207,7 +1207,44 @@ impl Builder {
       }
       Some(line_div)
    }
+
+   /// `text` of a styled `piece` at accessory size, `fallback` colored
+   /// without a color of its own. Italic needs the build's `font_style`, and
+   /// strikethrough is not drawn.
+   fn styled_span(
+      &self,
+      text: &str,
+      piece: &phoenix_runtime::Piece,
+      fallback: [f32; 4],
+   ) -> Option<RawDiv> {
+      /// `FontStyle::Italic` inside `Option<FontStyle>`.
+      const ITALIC: u8 = 1;
+      let color = piece.color.map_or(fallback, argb_to_hsla);
+      let weight = piece.style.bold.then_some(700.0);
+      let mut span = self.text_line_weighted(text, color, 12.0, weight)?;
+      self.style_div(&mut span, |s| {
+         if piece.style.italic
+            && let Some(field) = s.at.font_style
+         {
+            s.set(field, ITALIC);
+         }
+         if piece.style.monospace {
+            s.shared_string(s.at.font_family, SharedString::from_static(MONO_FONT));
+         }
+         if let Some(argb) = piece.background {
+            s.solid_background(argb_to_hsla(argb));
+            s.lengths(&s.at.corner_radii, gpui_px(3.0));
+            s.pad_xy(2.0, 0.0);
+         }
+      });
+      Some(span)
+   }
 }
+
+/// `Some(FlexWrap::Wrap)`.
+const FLEX_WRAP: u8 = 1;
+/// Discord's code font, as the plugin pages draw it.
+const MONO_FONT: &str = "gg sans mono";
 
 /// Returns the resolved address of `Div::into_any_element` for sibling desktop
 /// locators (`crate::modal`).
@@ -1601,13 +1638,60 @@ pub fn supports_accessories() -> bool {
       .is_some_and(|s| s.div_push_any.is_some() && s.str_into_any.is_some())
 }
 
+/// One accessory under a message row.
+pub enum Line<'a> {
+   /// Text in one color, or muted without one.
+   Plain(&'a str, Option<u32>),
+   /// A styled decorator's pieces, each in its own look.
+   Styled(&'a [phoenix_runtime::Piece]),
+}
+
+/// How a message row is colored. Each is 32-bit ARGB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowLook {
+   /// Text color with an accent bar and a faint wash of it.
+   pub tint:       Option<u32>,
+   /// Text color alone.
+   pub text_color: Option<u32>,
+   /// Filled behind the row, its alpha kept.
+   pub background: Option<u32>,
+}
+
+/// `pieces` cut at `\n` into the visual lines they draw, each a list of
+/// non-empty runs and their pieces. Empty lines are dropped.
+fn styled_lines(pieces: &[phoenix_runtime::Piece]) -> Vec<Vec<(&str, &phoenix_runtime::Piece)>> {
+   let mut lines = vec![Vec::new()];
+   for piece in pieces {
+      for (at, run) in piece.text.split('\n').enumerate() {
+         if at > 0 {
+            lines.push(Vec::new());
+         }
+         if !run.is_empty()
+            && let Some(line) = lines.last_mut()
+         {
+            line.push((run, piece));
+         }
+      }
+   }
+   lines.retain(|line| !line.is_empty());
+   lines
+}
+
+/// The theme's text dimmed like Vencord's edit history: 80% brightness on
+/// dark themes, half opacity on light ones.
+fn dimmed_text() -> [f32; 4] {
+   let pal = crate::mana_theme::sunbird_palette();
+   let [h, s, l, a] = crate::mana_theme::color_to_hsla(pal.text, None);
+   if pal.bg_code.relative_luminance() > 0.35 {
+      [h, s, l, a * 0.5]
+   } else {
+      [h, s, l * 0.8, a]
+   }
+}
+
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
-/// accessory lines underneath and an optional tinted left accent bar.
-pub fn wrap_with_accessories(
-   sret: *mut RawAnyElement,
-   lines: &[(String, Option<u32>)],
-   tint: Option<u32>,
-) -> bool {
+/// accessory lines underneath, colored by `look`.
+pub fn wrap_with_accessories(sret: *mut RawAnyElement, lines: &[Line<'_>], look: RowLook) -> bool {
    let muted = crate::mana_theme::color_to_hsla(
       crate::mana_theme::sunbird_palette().text_muted,
       Some(0.85),
@@ -1627,16 +1711,23 @@ pub fn wrap_with_accessories(
    let mut orig = unsafe { ptr::read(sret) };
 
    let mut outer = b.v_stack(2.0);
-   if let Some(argb) = tint {
-      let hsla = argb_to_hsla(argb);
-      // The text color is inherited by child text runs.
+   if look != RowLook::default() {
       b.style_div(&mut outer, |s| {
-         s.hsla(s.at.text_color, hsla);
-         s.length(s.at.border_widths[3], gpui_px(3.0));
-         s.hsla(s.at.border_color, hsla);
-         // A faint wash of the tint behind the whole row.
-         let [h, sat, l, _] = hsla;
-         s.solid_background([h, sat, l, 0.12]);
+         // The text color is inherited by child text runs.
+         if let Some(argb) = look.tint.or(look.text_color) {
+            s.hsla(s.at.text_color, argb_to_hsla(argb));
+         }
+         if let Some(argb) = look.tint {
+            let hsla = argb_to_hsla(argb);
+            s.length(s.at.border_widths[3], gpui_px(3.0));
+            s.hsla(s.at.border_color, hsla);
+            // A faint wash of the tint behind the whole row.
+            let [h, sat, l, _] = hsla;
+            s.solid_background([h, sat, l, 0.12]);
+         }
+         if let Some(argb) = look.background {
+            s.solid_background(argb_to_hsla(argb));
+         }
       });
    }
    if !b.push_any(&mut outer, &mut orig) {
@@ -1654,15 +1745,32 @@ pub fn wrap_with_accessories(
          s.length(bottom, gpui_px(4.0));
          s.length(left, gpui_px(72.0));
       });
-      for (text, color) in lines {
-         let hsla = color.map_or(muted, argb_to_hsla);
-         for subline in text.lines() {
-            if subline.is_empty() {
-               continue;
-            }
-            if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
-               acc_box = b.push_div(acc_box, line_div);
-            }
+      for line in lines {
+         match line {
+            Line::Plain(text, color) => {
+               let hsla = color.map_or(muted, argb_to_hsla);
+               for subline in text.lines() {
+                  if subline.is_empty() {
+                     continue;
+                  }
+                  if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
+                     acc_box = b.push_div(acc_box, line_div);
+                  }
+               }
+            },
+            Line::Styled(pieces) => {
+               let dimmed = dimmed_text();
+               for runs in styled_lines(pieces) {
+                  let mut row = chain(sym.div_flex, b.raw_div());
+                  b.style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
+                  for (text, piece) in runs {
+                     if let Some(span) = b.styled_span(text, piece, dimmed) {
+                        row = b.push_div(row, span);
+                     }
+                  }
+                  acc_box = b.push_div(acc_box, row);
+               }
+            },
          }
       }
       outer = b.push_div(outer, acc_box);
@@ -3328,4 +3436,34 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
       BtnVariant::Secondary,
       Action::CheckUpdates,
    )
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_runtime::{
+      Piece,
+      PieceStyle,
+   };
+
+   use super::styled_lines;
+
+   fn piece(text: &str) -> Piece {
+      Piece {
+         text:       text.to_owned(),
+         color:      None,
+         icons:      Vec::new(),
+         background: None,
+         style:      PieceStyle::default(),
+      }
+   }
+
+   #[test]
+   fn styled_lines_break_at_newlines_across_pieces() {
+      let pieces = [piece("a "), piece("b\nc"), piece("\n\nd")];
+      let lines = styled_lines(&pieces)
+         .into_iter()
+         .map(|line| line.into_iter().map(|(text, _)| text).collect::<Vec<_>>())
+         .collect::<Vec<_>>();
+      assert_eq!(lines, [vec!["a ", "b"], vec!["c"], vec!["d"]]);
+   }
 }

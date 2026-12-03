@@ -85,17 +85,24 @@ type RenderRowFn = unsafe extern "C" fn(
 ) -> *mut RawAnyElement;
 
 /// One rendered plugin message accessory line for Desktop GPUI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderedAccessory {
-   pub priority: i32,
-   pub text:     String,
-   pub color:    Option<u32>,
-   pub tint:     Option<u32>,
+   pub priority:   i32,
+   pub text:       String,
+   pub color:      Option<u32>,
+   pub tint:       Option<u32>,
    /// Discord's own SVG icons with their colors, drawn in place of `text`
    /// where icons can be drawn.
-   pub icons:    Vec<gpui::Icon>,
+   pub icons:      Vec<gpui::Icon>,
    /// Drawn at the end of a channel row, from `side: "end"`.
-   pub end:      bool,
+   pub end:        bool,
+   /// A styled decorator's pieces, each drawn in its own look in place of
+   /// `text`.
+   pub runs:       Vec<Piece>,
+   /// The row's text color without `tint`'s bar and wash.
+   pub text_color: Option<u32>,
+   /// Filled behind the whole row.
+   pub background: Option<u32>,
 }
 
 impl RenderedAccessory {
@@ -108,6 +115,9 @@ impl RenderedAccessory {
          tint: rendered.tint,
          icons: rendered.icons().take(8).filter_map(icon_of).collect(),
          end,
+         runs: if rendered.styled { rendered.pieces.clone() } else { Vec::new() },
+         text_color: rendered.text_color,
+         background: rendered.background,
       }
    }
 
@@ -391,7 +401,9 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
       return None;
    };
    // The body's tint was read earlier in this render, so a tint needs another.
-   let tinted = items.iter().any(|item| item.tint.is_some());
+   let tinted = items
+      .iter()
+      .any(|item| item.tint.is_some() || item.text_color.is_some());
    if publish(message_id, items, revision) && tinted {
       invalidate_discord_windows();
    }
@@ -424,13 +436,14 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 /// workers.
 const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
-/// Fast read-only tint lookup for the body and header detours (called inside
-/// `MessageRow::render`). Cache misses are queued right afterward by
-/// `render_row_detour`, which triggers a repaint.
+/// Fast read-only lookup of the text color a tint or styled decorator asks
+/// for, for the body and header detours (called inside `MessageRow::render`).
+/// Cache misses are queued right afterward by `render_row_detour`, which
+/// triggers a repaint.
 pub fn cached_tint(message_id: u64) -> Option<u32> {
    match CACHE.read().ok()?.get(message_id)? {
       CacheEntry::Ready(items) | CacheEntry::Partial(items) => {
-         items.iter().rev().find_map(|item| item.tint)
+         items.iter().rev().find_map(|item| item.tint.or(item.text_color))
       },
       CacheEntry::Pending => None,
    }
@@ -707,18 +720,29 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       return;
    };
 
-   let tint = items.iter().rev().find_map(|item| item.tint);
+   let look = gpui::RowLook {
+      tint:       items.iter().rev().find_map(|item| item.tint),
+      text_color: items.iter().rev().find_map(|item| item.text_color),
+      background: items.iter().rev().find_map(|item| item.background),
+   };
    let lines = items
-      .into_iter()
-      .filter(|item| !item.text.is_empty())
-      .map(|item| (item.text, item.color))
+      .iter()
+      .filter_map(|item| {
+         if !item.runs.is_empty() {
+            Some(gpui::Line::Styled(&item.runs))
+         } else if item.text.is_empty() {
+            None
+         } else {
+            Some(gpui::Line::Plain(&item.text, item.color))
+         }
+      })
       .collect::<Vec<_>>();
-   if lines.is_empty() && tint.is_none() {
+   if lines.is_empty() && look == gpui::RowLook::default() {
       return;
    }
 
    let _ = std::panic::catch_unwind(|| {
-      gpui::wrap_with_accessories(sret, &lines, tint);
+      gpui::wrap_with_accessories(sret, &lines, look);
    });
 }
 
