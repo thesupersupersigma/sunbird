@@ -71,9 +71,13 @@ pub fn hover_bar(ix: &Index<'_>) -> Found<HoverBar> {
       .and(&ix.literal(b"hover-bar"));
    let container = containers.one("hover bar container")?;
    let render = containers.callers().one("hover bar render")?;
+   // Build 2383 inlines the render into the message body builder, which takes
+   // seven arguments and keeps the props in its own frame, so neither an
+   // entry hook nor the props bytes carry over (the accessories hook already
+   // owns that entry).
    if let Some(arity) = stack_arity(ix, &render) {
       return Err(format!(
-         "hover bar render {:#x} takes {arity} arguments, not three",
+         "hover bar render {:#x} takes {arity} arguments, not the props, theme and flag (inlined)",
          render.start
       ));
    }
