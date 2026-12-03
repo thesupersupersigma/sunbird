@@ -62,13 +62,24 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
+      Align,
       Choice,
+      Component,
       Decorator,
       MessageAction,
+      Mounted,
+      Node,
       Piece,
       Rendered,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      add_edited_click,
       add_message_action,
       decorate,
+      open_page,
+      skip_edit_last,
       toast,
    },
 };
@@ -176,6 +187,9 @@ enum Hook {
    Clear,
    Highlight,
    Parent,
+   SkipEdit,
+   Edited,
+   HistoryPage,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -258,6 +272,8 @@ thread_local! {
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static GATES: RefCell<Vec<Mounted>> = const { RefCell::new(Vec::new()) };
+   static PAGE: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static PARENTS: RefCell<HashMap<u64, Parent>> = RefCell::new(HashMap::new());
 }
 
@@ -1029,6 +1045,191 @@ fn strip_attachments(message: &Value, ids: &[u64]) {
    message.set("attachments", &kept.to_json());
 }
 
+/// Fills `referenced_message` on a reply to a logged deleted message, which
+/// Discord sends as `null` once the parent is gone, so the preview keeps the
+/// parent's text after a reload. True when it filled one.
+fn fill_reply(message: &Value) -> bool {
+   let missing = message
+      .get("referenced_message")
+      .is_none_or(|parent| parent.kind() == sunbird::plugin::json::Kind::Null);
+   let Some(parent) = message
+      .get("message_reference")
+      .and_then(|reference| reference.get("message_id"))
+      .and_then(|id| id.unsigned())
+   else {
+      return false;
+   };
+   if !missing {
+      return false;
+   }
+   let stored = STATE.with_borrow(|state| {
+      let entry = state.seen.get(&parent)?;
+      entry.deleted_at?;
+      entry.message.clone()
+   });
+   stored.is_some_and(|stored| message.set("referenced_message", &stored))
+}
+
+/// One version of an edited message on the history page: when it became the
+/// text, if known, and the text.
+#[derive(Debug, PartialEq, Eq)]
+struct Version {
+   since: Option<u64>,
+   text:  String,
+}
+
+/// The logged versions, oldest first, ending with `current`. Each earlier text
+/// stood from the edit before it, the first from `sent`.
+fn versions(changes: &[Change], current: &str, sent: Option<u64>) -> Vec<Version> {
+   let mut since = sent;
+   let mut out = Vec::with_capacity(changes.len() + 1);
+   for edit in changes.iter().filter(|change| !change.removed) {
+      out.push(Version {
+         since,
+         text: edit.text.clone(),
+      });
+      since = Some(edit.at);
+   }
+   out.push(Version {
+      since,
+      text: current.to_owned(),
+   });
+   out
+}
+
+/// `at` as the device's local date and time, `2026-12-03 18:04`.
+fn stamp(at: u64) -> String {
+   local_stamp(at, utc_offset(at))
+}
+
+fn local_stamp(at: u64, offset: i32) -> String {
+   let secs = (at / 1000).saturating_add_signed(i64::from(offset));
+   let days = i64::try_from(secs / 86_400).unwrap_or(0);
+   // Howard Hinnant's civil_from_days.
+   let shifted = days + 719_468;
+   let era = shifted.div_euclid(146_097);
+   let day_of_era = shifted - era * 146_097;
+   let year_of_era =
+      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+   let month_index = (5 * day_of_year + 2) / 153;
+   let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+   let month = if month_index < 10 {
+      month_index + 3
+   } else {
+      month_index - 9
+   };
+   let year = year_of_era + era * 400 + i64::from(month <= 2);
+   format!(
+      "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+      (secs / 3600) % 24,
+      (secs / 60) % 60
+   )
+}
+
+/// `text` split into runs the page draws in one style each: fenced code as
+/// code, `#` headings as headings, quotes and `-#` subtext as muted, and the
+/// rest as body text with its inline markers left in.
+fn blocks(text: &str) -> Vec<(TextStyle, String)> {
+   let mut out: Vec<(TextStyle, String)> = Vec::new();
+   let mut fenced = false;
+   for line in text.split('\n') {
+      if line.trim_start().starts_with("```") {
+         fenced = !fenced;
+         continue;
+      }
+      let (style, line) = if fenced {
+         (TextStyle::Code, line)
+      } else if let Some(rest) = ["### ", "## ", "# "]
+         .iter()
+         .find_map(|marker| line.strip_prefix(marker))
+      {
+         (TextStyle::Heading, rest)
+      } else if let Some(rest) = line.strip_prefix("> ").or_else(|| line.strip_prefix("-# ")) {
+         (TextStyle::Muted, rest)
+      } else {
+         (TextStyle::Body, line)
+      };
+      match out.last_mut() {
+         Some((last, run)) if *last == style && style != TextStyle::Heading => {
+            run.push('\n');
+            run.push_str(line);
+         },
+         _ => out.push((style, line.to_owned())),
+      }
+   }
+   out.retain(|(_, run)| !run.is_empty());
+   out
+}
+
+fn text_node(value: String, style: TextStyle) -> Result<Node, String> {
+   Node::create(
+      Hook::HistoryPage.into(),
+      &Component::Text(Text {
+         value,
+         style,
+         color: None,
+      }),
+   )
+   .map_err(|err| err.name().to_owned())
+}
+
+fn column(gap: Space) -> Result<Node, String> {
+   Node::create(
+      Hook::HistoryPage.into(),
+      &Component::Column(Stack {
+         gap,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   )
+   .map_err(|err| err.name().to_owned())
+}
+
+/// Vencord's "Message Edit History": every logged version of message `id`,
+/// newest first, each under the time it became the text.
+fn open_history(id: u64, message: &Message) -> Result<(), String> {
+   let entry = STATE
+      .with_borrow(|state| state.seen.get(&id).cloned())
+      .ok_or("not logged")?;
+   let current = message.content().unwrap_or(entry.content);
+   let sent = message
+      .json()
+      .get("timestamp")
+      .and_then(|at| at.text())
+      .and_then(|at| iso_millis(&at));
+   let root = column(Space::Lg)?;
+   let shown = versions(&entry.changes, &current, sent);
+   let last = shown.len() - 1;
+   for (index, version) in shown.into_iter().enumerate().rev() {
+      let section = column(Space::Xs)?;
+      let when = version.since.map_or_else(
+         || "Before logging".to_owned(),
+         |at| {
+            let verb = if index == 0 { "Sent" } else { "Edited" };
+            format!("{verb} {}", stamp(at))
+         },
+      );
+      let label = if index == last {
+         format!("{when} · current")
+      } else {
+         when
+      };
+      section.insert(&text_node(label, TextStyle::Label)?, None);
+      let runs = blocks(&version.text);
+      if runs.is_empty() {
+         section.insert(&text_node("(empty)".to_owned(), TextStyle::Muted)?, None);
+      }
+      for (style, run) in runs {
+         section.insert(&text_node(run, style)?, None);
+      }
+      root.insert(&section, None);
+   }
+   let mounted = open_page("Message Edit History", &root).map_err(|err| err.name().to_owned())?;
+   PAGE.set(Some(mounted));
+   Ok(())
+}
+
 struct MessageLogger;
 
 #[sunbird_sdk::plugin(
@@ -1097,6 +1298,17 @@ impl Plugin for MessageLogger {
       });
       INTERCEPTORS.set(vec![messages_get, delete_confirm]);
       HOOKS.set(hooks);
+      // Windows Desktop only; elsewhere they refuse and the plugin goes
+      // without.
+      GATES.set(
+         [
+            skip_edit_last(Hook::SkipEdit.into()),
+            add_edited_click(Hook::Edited.into()),
+         ]
+         .into_iter()
+         .filter_map(Result::ok)
+         .collect(),
+      );
 
       define_settings();
       read_account();
@@ -1112,6 +1324,10 @@ impl Plugin for MessageLogger {
             };
             if message.id().is_some() && message.content().is_some() && logged(&message) {
                remember(&message);
+            }
+            let value = payload.json();
+            if fill_reply(&value) {
+               let _ = set_raw_json(payload, &value.to_text());
             }
             Verdict::Keep
          },
@@ -1401,7 +1617,11 @@ impl Plugin for MessageLogger {
                   .and_then(|text| text.parse::<u64>().ok())
             })?;
             let kept = deleted_in(channel_id, &page, &query_pairs(&request));
-            if kept.is_empty() {
+            let mut filled = false;
+            for item in page.iter().chain(&kept) {
+               filled |= fill_reply(item);
+            }
+            if kept.is_empty() && !filled {
                return None;
             }
             let mut merged = page;
@@ -1450,7 +1670,8 @@ impl Plugin for MessageLogger {
          state.seen.get(&id).is_some_and(|entry| {
             match tag {
                Hook::Clear => has_history(entry),
-               Hook::Highlight => entry.deleted_at.is_some(),
+               Hook::Highlight | Hook::SkipEdit => entry.deleted_at.is_some(),
+               Hook::Edited => entry.changes.iter().any(|change| !change.removed),
                _ => false,
             }
          })
@@ -1471,7 +1692,27 @@ impl Plugin for MessageLogger {
             });
             invalidate(id);
          },
+         Hook::Edited => {
+            if let Err(err) = open_history(id, message) {
+               write(Level::Warn, &format!("edit history: {err}"));
+            }
+         },
          _ => {},
+      }
+   }
+
+   async fn ui_event(
+      tag: Hook,
+      event: exports::sunbird::plugin::ui_handler::Event,
+      _place: sunbird::plugin::types::Place,
+   ) {
+      if tag == Hook::HistoryPage
+         && matches!(
+            event,
+            exports::sunbird::plugin::ui_handler::Event::Dismissed
+         )
+      {
+         PAGE.set(None);
       }
    }
 
@@ -1491,6 +1732,7 @@ impl Plugin for MessageLogger {
          return;
       };
       restored.set("nonce", "null");
+      fill_reply(&restored);
       let _ = enqueue(Event::MessageCreate.name(), &restored.to_text());
    }
 
