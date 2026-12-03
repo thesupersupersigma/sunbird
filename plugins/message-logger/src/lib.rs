@@ -1,3 +1,5 @@
+mod markdown;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -46,7 +48,9 @@ use sunbird::plugin::{
       set_raw_json,
    },
    settings::{
+      Choice as SelectChoice,
       Kind,
+      Select,
       Spec,
       SwitchSpec,
    },
@@ -66,7 +70,10 @@ use sunbird::plugin::{
       Decorator,
       MessageAction,
       Piece,
+      PieceStyle,
       Rendered,
+      StyledPiece,
+      StyledRendered,
       add_message_action,
       decorate,
       toast,
@@ -78,6 +85,15 @@ use sunbird_sdk::{
    Event,
 };
 
+/// Vencord's `deleteStyle`.
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum DeleteStyle {
+   #[choice(value = "text", label = "Red text")]
+   Text,
+   #[choice(value = "overlay", label = "Red overlay")]
+   Overlay,
+}
+
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
@@ -87,6 +103,13 @@ struct Options {
       default = true
    )]
    keep_deleted:         bool,
+   #[setting(
+      key = "deleteStyle",
+      title = "Deleted message style",
+      description = "How deleted messages are marked. Phones draw no overlay and use red text",
+      default = DeleteStyle::Text
+   )]
+   delete_style:         DeleteStyle,
    #[setting(
       key = "logEdits",
       title = "Log edits",
@@ -179,6 +202,15 @@ enum Hook {
 }
 
 const RED: u32 = 0xFFF23F43;
+/// Vencord's overlay, `--red-430` at 15%.
+const OVERLAY: u32 = 0x26F0_4747;
+/// `--red-460`, Vencord's link and embed title color on deleted messages.
+const RED_LINK: u32 = 0xFFBE_3535;
+/// `--text-link` on dark themes.
+const LINK: u32 = 0xFF00_A8FC;
+/// Behind inline code and spoilers in the history, readable on either theme.
+const CODE_BG: u32 = 0x2E80_8080;
+const SPOILER_BG: u32 = 0x4D80_8080;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
@@ -693,27 +725,62 @@ fn iso_millis(text: &str) -> Option<u64> {
    u64::try_from(seconds * 1000 + millis).ok()
 }
 
-fn history_text(entry: &Entry) -> String {
-   entry
-      .changes
-      .iter()
-      .map(|change| {
-         if change.removed {
-            format!("Removed {} · {}", change.text, clock(change.at))
-         } else {
-            format!(
-               "{} · edited {}",
-               if change.text.is_empty() {
-                  "(empty)"
-               } else {
-                  &change.text
-               },
-               clock(change.at)
-            )
+fn styled(text: String, color: Option<u32>) -> StyledPiece {
+   StyledPiece {
+      text,
+      color,
+      background: None,
+      style: PieceStyle::empty(),
+   }
+}
+
+/// `argb` at 80% brightness, Vencord's dimming of edit history.
+fn dimmed(argb: u32) -> u32 {
+   let [a, r, g, b] = argb.to_be_bytes();
+   let dim = |channel: u8| u8::try_from(u16::from(channel) * 4 / 5).unwrap_or(channel);
+   u32::from_be_bytes([a, dim(r), dim(g), dim(b)])
+}
+
+/// The earlier versions as lines, their markdown drawn, red on a deleted
+/// message. Uncolored text is the theme's, which the client dims.
+fn history_pieces(entry: &Entry, red: bool) -> Vec<StyledPiece> {
+   let base = red.then_some(dimmed(RED));
+   let link = dimmed(if red { RED_LINK } else { LINK });
+   let mut pieces = Vec::new();
+   for (at, change) in entry.changes.iter().enumerate() {
+      if at > 0 {
+         pieces.push(styled("\n".to_owned(), base));
+      }
+      if change.removed {
+         pieces.push(styled(
+            format!("Removed {} · {}", change.text, clock(change.at)),
+            base,
+         ));
+         continue;
+      }
+      if change.text.is_empty() {
+         pieces.push(styled("(empty)".to_owned(), base));
+      }
+      pieces.extend(markdown::parse(&change.text).into_iter().map(|run| {
+         let mut style = PieceStyle::empty();
+         style.set(PieceStyle::BOLD, run.style.bold);
+         style.set(PieceStyle::ITALIC, run.style.italic);
+         style.set(PieceStyle::MONOSPACE, run.style.code);
+         style.set(PieceStyle::STRIKETHROUGH, run.style.strike);
+         StyledPiece {
+            text: run.text,
+            color: if run.style.link { Some(link) } else { base },
+            background: if run.style.code {
+               Some(CODE_BG)
+            } else {
+               run.style.spoiler.then_some(SPOILER_BG)
+            },
+            style,
          }
-      })
-      .collect::<Vec<_>>()
-      .join("\n")
+      }));
+      pieces.push(styled(format!(" · edited {}", clock(change.at)), base));
+   }
+   pieces
 }
 
 fn is_deleted(id: u64) -> bool {
@@ -1058,8 +1125,13 @@ impl Plugin for MessageLogger {
          intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
       ];
-      let history = decorate(Hook::History.into(), Decoration::MessageContent.name(), 1)?;
-      let deleted = decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?;
+      // Loaders without styled decorations get the plain lines and tint.
+      let styled = |tag: Hook| {
+         decorate(tag.into(), Decoration::MessageStyled.name(), 1)
+            .or_else(|_| decorate(tag.into(), Decoration::MessageContent.name(), 1))
+      };
+      let history = styled(Hook::History)?;
+      let deleted = styled(Hook::Deleted)?;
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
       let action = |tag: Hook, label: &str, icon: &str, danger: bool| {
@@ -1312,42 +1384,52 @@ impl Plugin for MessageLogger {
       }
    }
 
-   fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
+   fn render_styled(tag: Hook, id: Snowflake) -> Option<StyledRendered> {
       bind(current_user());
       let entry = STATE.with_borrow(|state| state.seen.get(&id).cloned())?;
+      let options = Options::load();
+      let marked =
+         entry.deleted_at.is_some() && !STATE.with_borrow(|state| state.plain.contains(&id));
+      // Phones draw no row background, so they keep red text.
+      let overlay = options.delete_style == DeleteStyle::Overlay && is_desktop();
       match tag {
          Hook::History => {
-            if !Options::load().keep_edits || entry.changes.is_empty() {
+            if !options.keep_edits || entry.changes.is_empty() {
                return None;
             }
-            let text = history_text(&entry);
-            let red =
-               entry.deleted_at.is_some() && !STATE.with_borrow(|state| state.plain.contains(&id));
-            Some(Rendered {
-               pieces: vec![Piece {
-                  text,
-                  color: if red { Some(RED) } else { None },
-                  icons: Vec::new(),
-               }],
-               tint:   None,
+            Some(StyledRendered {
+               pieces:     history_pieces(&entry, marked && !overlay),
+               text_color: None,
+               background: None,
             })
          },
          Hook::Deleted => {
             let at = entry.deleted_at?;
-            if STATE.with_borrow(|state| state.plain.contains(&id)) {
+            if !marked {
                return None;
             }
-            Some(Rendered {
-               pieces: vec![Piece {
-                  text:  format!("Deleted · {}", clock(at)),
-                  color: Some(RED),
-                  icons: Vec::new(),
-               }],
-               tint:   Some(RED),
+            Some(StyledRendered {
+               pieces:     vec![styled(format!("Deleted · {}", clock(at)), Some(RED))],
+               text_color: (!overlay).then_some(RED),
+               background: overlay.then_some(OVERLAY),
             })
          },
          _ => None,
       }
+   }
+
+   /// For loaders without styled decorations: the same lines as plain text.
+   fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
+      let styled = Self::render_styled(tag, id)?;
+      let color = styled.pieces.iter().find_map(|piece| piece.color);
+      Some(Rendered {
+         pieces: vec![Piece {
+            text: styled.pieces.into_iter().map(|piece| piece.text).collect(),
+            color,
+            icons: Vec::new(),
+         }],
+         tint:   styled.text_color.or(styled.background.map(|_| RED)),
+      })
    }
 
    async fn discord_rewrite_response(
@@ -1504,6 +1586,15 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
+         OptionsKey::DeleteStyle => {
+            for decorator in [&HISTORY, &DELETED] {
+               decorator.with_borrow(|decorator| {
+                  if let Some(decorator) = decorator.as_ref() {
+                     decorator.invalidate(None);
+                  }
+               });
+            }
+         },
          _ => {},
       }
    }
@@ -1526,6 +1617,26 @@ fn define_settings() {
          kind:        Kind::Switch(SwitchSpec {
             default: true,
             holds:   None,
+         }),
+      },
+      Spec {
+         key:         "deleteStyle".to_owned(),
+         title:       "Deleted message style".to_owned(),
+         description: Some(
+            "How deleted messages are marked. Phones draw no overlay and use red text".to_owned(),
+         ),
+         kind:        Kind::Select(Select {
+            options: vec![
+               SelectChoice {
+                  value: "text".to_owned(),
+                  label: "Red text".to_owned(),
+               },
+               SelectChoice {
+                  value: "overlay".to_owned(),
+                  label: "Red overlay".to_owned(),
+               },
+            ],
+            default: "text".to_owned(),
          }),
       },
       Spec {
