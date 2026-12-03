@@ -66,4 +66,5 @@ world plugin {
    export discord-handler;
    export discord-write-handler;
    export messages-handler;
+   export styled-handler;
 }

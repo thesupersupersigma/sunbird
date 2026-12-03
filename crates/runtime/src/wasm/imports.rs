@@ -2026,9 +2026,9 @@ impl ui::Host for Guest {
       decoration: String,
       priority: i32,
    ) -> Result<Resource<crate::wasm::decorations::Decorator>, ui::UiError> {
-      let decoration =
+      let (decoration, styled) =
          crate::wasm::decorations::named(&decoration).ok_or(ui::UiError::NotFoundInThisBuild)?;
-      self.add_decorator(tag, decoration, priority, String::new())
+      self.add_decorator(tag, decoration, styled, priority, String::new())
    }
 
    fn add_profile_section(
@@ -2037,7 +2037,7 @@ impl ui::Host for Guest {
       title: String,
       priority: i32,
    ) -> Result<Resource<crate::wasm::decorations::Decorator>, ui::UiError> {
-      self.add_decorator(tag, Decoration::ProfileSection, priority, title)
+      self.add_decorator(tag, Decoration::ProfileSection, false, priority, title)
    }
 
    fn add_profile_tab(

@@ -211,6 +211,7 @@ pub struct Exports {
    discord:       Option<handlers::discord_handler::Guest>,
    discord_write: Option<handlers::discord_write_handler::Guest>,
    messages:      Option<handlers::messages_handler::Guest>,
+   styled:        Option<handlers::styled_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -238,6 +239,7 @@ impl Exports {
          discord:       optional!(discord_handler),
          discord_write: optional!(discord_write_handler),
          messages:      optional!(messages_handler),
+         styled:        optional!(styled_handler),
       })
    }
 }

@@ -190,17 +190,36 @@ pub struct Glyph {
 /// One run of what a wasm decorator drew. Colors are 32-bit ARGB.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Piece {
-   pub text:  String,
-   pub color: Option<u32>,
-   pub icons: Vec<Glyph>,
+   pub text:       String,
+   pub color:      Option<u32>,
+   pub icons:      Vec<Glyph>,
+   /// Filled behind the text, from styled decorators only.
+   pub background: Option<u32>,
+   pub style:      PieceStyle,
+}
+
+/// How a styled decorator's piece is drawn where the platform can. No
+/// platform draws strikethrough yet, so it is dropped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PieceStyle {
+   pub bold:      bool,
+   pub italic:    bool,
+   pub monospace: bool,
 }
 
 /// What one wasm decorator drew for one item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
-   pub priority: i32,
-   pub pieces:   Vec<Piece>,
-   pub tint:     Option<u32>,
+   pub priority:   i32,
+   pub pieces:     Vec<Piece>,
+   pub tint:       Option<u32>,
+   /// From a `message-styled` decorator, whose pieces each keep their look
+   /// and default to the theme's text, dimmed.
+   pub styled:     bool,
+   /// The message's author and text color, without `tint`'s bar and wash.
+   pub text_color: Option<u32>,
+   /// Filled behind the message's whole row.
+   pub background: Option<u32>,
 }
 
 impl Rendered {

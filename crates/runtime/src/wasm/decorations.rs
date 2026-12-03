@@ -18,6 +18,7 @@ use crate::{
    Decoration,
    Glyph,
    Piece,
+   PieceStyle,
    Rendered,
    WasmDecorator,
    wasm::{
@@ -32,6 +33,8 @@ struct Registration {
    decorator: WasmDecorator,
    session:   Weak<Session>,
    tag:       u32,
+   /// Answered through `styled-handler.render-styled`.
+   styled:    bool,
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
@@ -52,11 +55,14 @@ const fn slot(decoration: Decoration) -> usize {
    }
 }
 
-/// The places `ui.decorate` takes by name. Profile sections come through
-/// `add-profile-section` instead.
+/// The places `ui.decorate` takes by name, and whether the decorator is
+/// styled. Profile sections come through `add-profile-section` instead.
 #[must_use]
-pub fn named(name: &str) -> Option<Decoration> {
-   Some(match name {
+pub fn named(name: &str) -> Option<(Decoration, bool)> {
+   if name == "message-styled" {
+      return Some((Decoration::MessageContent, true));
+   }
+   let decoration = match name {
       "message-content" => Decoration::MessageContent,
       "message-header" => Decoration::MessageHeader,
       "member-name" => Decoration::MemberName,
@@ -65,7 +71,8 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
       _ => return None,
-   })
+   };
+   Some((decoration, false))
 }
 
 /// A plugin's registration, which it takes down when dropped.
@@ -86,6 +93,7 @@ impl Guest {
       &mut self,
       tag: u32,
       decoration: Decoration,
+      styled: bool,
       priority: i32,
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
@@ -107,6 +115,7 @@ impl Guest {
          decorator: decorator.clone(),
          session: self.session.clone(),
          tag,
+         styled,
       });
       if let Some(platform) = crate::platform() {
          platform.decorator_added(&decorator);
@@ -160,7 +169,7 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
 /// decorators, so the lock goes before calling them.
 #[must_use]
 pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+   let (session, tag, priority, styled) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -168,31 +177,82 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.styled,
          )
       })?;
-   let rendered = session.upgrade()?.blocking(async |accessor, exports| {
-      match exports.ui.as_ref() {
-         Some(handler) => handler.call_render(accessor, tag, id).await,
-         None => Ok(None),
-      }
-   })??;
-   let pieces = rendered
-      .pieces
-      .into_iter()
-      .map(|piece| {
-         Piece {
-            text:  piece.text,
-            color: piece.color,
-            icons: piece.icons.into_iter().map(Glyph::from).collect(),
+   let session = session.upgrade()?;
+   let rendered = if styled {
+      let rendered = session.blocking(async |accessor, exports| {
+         match exports.styled.as_ref() {
+            Some(handler) => handler.call_render_styled(accessor, tag, id).await,
+            None => Ok(None),
          }
-      })
-      .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
-      .collect::<Vec<_>>();
-   (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
-      priority,
-      pieces,
-      tint: rendered.tint,
-   })
+      })??;
+      Rendered {
+         priority,
+         pieces: rendered.pieces.into_iter().map(Piece::from).collect(),
+         tint: None,
+         styled: true,
+         text_color: rendered.text_color,
+         background: rendered.background,
+      }
+   } else {
+      let rendered = session.blocking(async |accessor, exports| {
+         match exports.ui.as_ref() {
+            Some(handler) => handler.call_render(accessor, tag, id).await,
+            None => Ok(None),
+         }
+      })??;
+      Rendered {
+         priority,
+         pieces: rendered
+            .pieces
+            .into_iter()
+            .map(|piece| {
+               Piece {
+                  text:       piece.text,
+                  color:      piece.color,
+                  icons:      piece.icons.into_iter().map(Glyph::from).collect(),
+                  background: None,
+                  style:      PieceStyle::default(),
+               }
+            })
+            .collect(),
+         tint: rendered.tint,
+         styled: false,
+         text_color: None,
+         background: None,
+      }
+   };
+   kept(rendered)
+}
+
+/// `rendered` without empty pieces, or `None` when it draws nothing.
+fn kept(mut rendered: Rendered) -> Option<Rendered> {
+   rendered
+      .pieces
+      .retain(|piece| !piece.text.is_empty() || !piece.icons.is_empty());
+   (!rendered.pieces.is_empty()
+      || rendered.tint.is_some()
+      || rendered.text_color.is_some()
+      || rendered.background.is_some())
+   .then_some(rendered)
+}
+
+impl From<ui::StyledPiece> for Piece {
+   fn from(piece: ui::StyledPiece) -> Self {
+      Self {
+         text:       piece.text,
+         color:      piece.color,
+         icons:      Vec::new(),
+         background: piece.background,
+         style:      PieceStyle {
+            bold:      piece.style.contains(ui::PieceStyle::BOLD),
+            italic:    piece.style.contains(ui::PieceStyle::ITALIC),
+            monospace: piece.style.contains(ui::PieceStyle::MONOSPACE),
+         },
+      }
+   }
 }
 
 impl From<ui::Glyph> for Glyph {

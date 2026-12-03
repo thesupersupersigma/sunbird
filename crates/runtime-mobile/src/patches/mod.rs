@@ -159,6 +159,9 @@ pub struct Rendered {
    pub tint:  Option<i64>,
    /// Images drawn after names by member and header decorations.
    pub icons: Vec<String>,
+   /// A text's `spans` drawn in place of `text` and `color`, from styled
+   /// decorators. Empty draws `text`.
+   pub spans: Vec<phoenix_wire::Value>,
 }
 
 /// A plugin's answer for one place: the text it renders, or whether its row

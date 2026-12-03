@@ -379,6 +379,7 @@ impl Templates {
             color: None,
             tint:  None,
             icons: Vec::new(),
+            spans: Vec::new(),
          });
          head.set(Prop::MARGIN, Some(Value::Rect([4.0, 0.0, 4.0, 8.0])));
          head.set(prop!("fontWeight"), Some(Value::I32(700)));
@@ -600,6 +601,7 @@ impl Templates {
                      color: None,
                      tint:  None,
                      icons: Vec::new(),
+                     spans: Vec::new(),
                   });
                   head.set(
                      Prop::ACCESSIBILITY_LABEL,
@@ -896,7 +898,10 @@ pub fn text(props: &Props, rendered: &Rendered) -> Draft {
       press: None,
       src:   None,
    };
-   node.set(prop!("spans"), None);
+   node.set(
+      prop!("spans"),
+      (!rendered.spans.is_empty()).then(|| Value::Arr(rendered.spans.clone())),
+   );
    node.set(Prop::TEXT, Some(Value::Str(rendered.text.clone())));
    if let Some(color) = rendered.color {
       node.set(Prop::COLOR, Some(Value::I64(color)));
