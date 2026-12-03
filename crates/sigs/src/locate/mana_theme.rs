@@ -981,9 +981,7 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
             return false;
          };
          if ix.isa == Isa::Aarch64 {
-            return size == QUAD_SIZE
-               && (dx_quad_upload(ix, &func, quads)
-                  || find_arm64_quads_offset(ix, func) == Some(quads));
+            return size == QUAD_SIZE && arm64_quads_at(ix, func, quads);
          }
          ix.image
             .read(func.start, func.end - func.start)
@@ -1376,6 +1374,12 @@ fn quads_end_offset(func: Func<'_>) -> Option<usize> {
          .then(|| usize::try_from(offset).ok()?.checked_sub(8))
          .flatten()
    })
+}
+
+/// Whether arm64 `func` reads `Scene::quads` at `quads`, in the Windows
+/// DirectX upload or the other renderers' buffer upload.
+fn arm64_quads_at(ix: &Index<'_>, func: Func<'_>, quads: usize) -> bool {
+   dx_quad_upload(ix, &func, quads) || find_arm64_quads_offset(ix, func) == Some(quads)
 }
 
 /// Whether `func` is the DirectX renderer's quad upload on Windows arm64: it

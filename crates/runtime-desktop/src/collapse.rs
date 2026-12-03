@@ -207,24 +207,32 @@ unsafe fn press(
 
 #[cfg(test)]
 mod tests {
-   use phoenix_runtime::Piece;
+   use phoenix_runtime::{
+      Piece,
+      PieceStyle,
+   };
 
    use super::*;
 
    fn drawn(texts: &[&str]) -> Rendered {
       Rendered {
-         priority: 0,
-         pieces:   texts
+         priority:   0,
+         pieces:     texts
             .iter()
             .map(|text| {
                Piece {
-                  text:  (*text).to_owned(),
-                  color: Some(0xFFFF_0000),
-                  icons: Vec::new(),
+                  text:       (*text).to_owned(),
+                  color:      Some(0xFFFF_0000),
+                  icons:      Vec::new(),
+                  background: None,
+                  style:      PieceStyle::default(),
                }
             })
             .collect(),
-         tint:     None,
+         tint:       None,
+         styled:     false,
+         text_color: None,
+         background: None,
       }
    }
 
