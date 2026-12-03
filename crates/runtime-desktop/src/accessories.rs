@@ -41,6 +41,7 @@ use crate::{
       BoundedCache,
       batch,
    },
+   collapse,
    double_click,
    gpui::{
       self,
@@ -189,6 +190,7 @@ pub fn active() -> bool {
 fn wasm_active() -> bool {
    phoenix_runtime::wasm_decorates(Decoration::MessageContent)
       || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+      || phoenix_runtime::wasm_decorates(Decoration::CollapseMessages)
 }
 
 /// Forgets what was drawn for `message_id`, or for every message, so wasm
@@ -353,6 +355,12 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                            .map(|rendered| RenderedAccessory::from_wasm(&rendered, false)),
                      );
                   }
+                  // Folds are kept apart, so a row keeps its fold while it is
+                  // asked again.
+                  let fold = phoenix_runtime::wasm_decorate(Decoration::CollapseMessages, mid)
+                     .iter()
+                     .find_map(|rendered| collapse::Fold::of(rendered, mid));
+                  any_visible |= collapse::remember(mid, fold);
                   let non_empty = !items.is_empty();
                   if complete(mid, items, revision) {
                      any_visible |= non_empty;
@@ -703,23 +711,20 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       return;
    }
 
-   let Some(items) = lookup_cached(message_id) else {
-      return;
-   };
-
-   let tint = items.iter().rev().find_map(|item| item.tint);
-   let lines = items
-      .into_iter()
-      .filter(|item| !item.text.is_empty())
-      .map(|item| (item.text, item.color))
-      .collect::<Vec<_>>();
-   if lines.is_empty() && tint.is_none() {
-      return;
+   if let Some(items) = lookup_cached(message_id) {
+      let tint = items.iter().rev().find_map(|item| item.tint);
+      let lines = items
+         .into_iter()
+         .filter(|item| !item.text.is_empty())
+         .map(|item| (item.text, item.color))
+         .collect::<Vec<_>>();
+      if !lines.is_empty() || tint.is_some() {
+         let _ = std::panic::catch_unwind(|| {
+            gpui::wrap_with_accessories(sret, &lines, tint);
+         });
+      }
    }
-
-   let _ = std::panic::catch_unwind(|| {
-      gpui::wrap_with_accessories(sret, &lines, tint);
-   });
+   let _ = std::panic::catch_unwind(|| collapse::apply(sret, message_id));
 }
 
 /// Locates and hooks Desktop Phoenix's same-client optimistic message delete

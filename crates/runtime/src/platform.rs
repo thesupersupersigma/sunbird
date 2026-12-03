@@ -174,6 +174,9 @@ pub enum Decoration {
    ServerTooltip,
    /// A titled section on phone profiles, by user id.
    ProfileSection,
+   /// Folds a run of messages into one summary row, by message id. Desktop
+   /// only.
+   CollapseMessages,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show

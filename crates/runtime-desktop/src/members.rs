@@ -92,7 +92,8 @@ impl Place {
          Decoration::MessageContent
          | Decoration::MessageHeader
          | Decoration::ServerTooltip
-         | Decoration::ProfileSection => None,
+         | Decoration::ProfileSection
+         | Decoration::CollapseMessages => None,
       }
    }
 

@@ -168,5 +168,11 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// Folds a run of messages into one row that opens on click, on Desktop. The id is the
+      /// message's. Answer with no pieces to leave a message alone, else the first piece's text
+      /// names the run by its first message's id. That first message also gives the row's text
+      /// while folded as the second piece and, optionally, while open as the third. The host
+      /// keeps each run folded until its row is clicked.
+      CollapseMessages = "collapse-messages",
    }
 }
