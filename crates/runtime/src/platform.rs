@@ -450,6 +450,17 @@ pub struct ChatTarget {
    pub user:    Option<u64>,
 }
 
+/// A question about one message that wasm plugins answer through
+/// `action-visible`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageGate {
+   /// `ui.skip-edit-last`: the up arrow passes over the message when it picks
+   /// one to edit.
+   SkipEditLast,
+   /// `ui.add-edited-click`: the message's "(edited)" marker takes presses.
+   EditedClick,
+}
+
 /// Why a theme or font change did not happen.
 #[derive(Clone, Debug)]
 pub enum LookError {
@@ -752,6 +763,12 @@ pub trait Platform: Sync {
    }
 
    fn chat_action_removed(&self, _action: u64) {}
+
+   /// Turns `gate` on or off. On, the platform asks [`crate::wasm_gated`] about
+   /// each message it applies to.
+   fn message_gate(&self, _gate: MessageGate, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    /// Whether wasm plugins take `picker`'s presses, through
    /// [`crate::wasm_emoji_pick`] and [`crate::wasm_sticker_pick`].

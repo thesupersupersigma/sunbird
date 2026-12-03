@@ -43,6 +43,8 @@ mod located;
 mod looks;
 pub mod mana_theme;
 mod members;
+#[cfg(windows)]
+mod message_edit;
 mod message;
 mod modal;
 mod notices;
@@ -96,6 +98,7 @@ use phoenix_runtime::{
    IconSpec,
    Look,
    LookError,
+   MessageGate,
    MountSlot,
    Notice,
    PageEvent,
@@ -389,6 +392,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    #[cfg(windows)]
    feature("hover_bar", || hover_bar::install(&image, &ix));
+   feature("message_edit", || message_edit::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
       views::install(&ix);
@@ -975,6 +979,16 @@ impl Platform for Desktop {
 
    fn chat_action_removed(&self, action: u64) {
       chat_menu::removed(action);
+   }
+
+   fn message_gate(&self, gate: MessageGate, on: bool) -> Result<(), UiRefusal> {
+      #[cfg(windows)]
+      return message_edit::enable(gate, on);
+      #[cfg(not(windows))]
+      {
+         let _ = (gate, on);
+         Err(UiRefusal::NotOnThisPlatform)
+      }
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {

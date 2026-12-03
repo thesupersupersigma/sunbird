@@ -48,6 +48,8 @@ pub mod media_viewer;
 #[cfg(desktop_locators)]
 pub mod message;
 #[cfg(desktop_locators)]
+pub mod message_edit;
+#[cfg(desktop_locators)]
 pub mod modal;
 pub mod menu;
 #[cfg(desktop_locators)]
@@ -1101,6 +1103,32 @@ pub const LOCATORS: &[Locator] = &[
          hookable(ix, found.build)?;
          hookable(ix, found.video.render)?;
          Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "edit last message",
+      families: DESKTOP,
+      // `ui.skip-edit-last` is only turned on for Windows.
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Pe {
+            message_edit::edit_last(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("not a Windows build".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "edited marker",
+      families: DESKTOP,
+      // `ui.add-edited-click` is only turned on for Windows.
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Pe {
+            message_edit::edited_marker(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("not a Windows build".to_owned())
+         }
       },
    },
    #[cfg(desktop_locators)]

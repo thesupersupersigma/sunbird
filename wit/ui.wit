@@ -301,6 +301,13 @@ interface ui {
    /// `ui-handler.action-visible` answers true for with `tag`, until dropped. Windows Desktop
    /// only.
    hide-hover-buttons: func(tag: u32) -> result<mounted, ui-error>;
+   /// Makes Discord's "(edited)" marker pressable on each message `ui-handler.action-visible`
+   /// answers true for with `tag`, until dropped. A press calls `ui-handler.on-message-action`
+   /// with `tag`. Windows Desktop only.
+   add-edited-click: func(tag: u32) -> result<mounted, ui-error>;
+   /// Passes over each message `ui-handler.action-visible` answers true for with `tag` when the
+   /// up arrow picks the last message to edit, until dropped. Windows Desktop only.
+   skip-edit-last: func(tag: u32) -> result<mounted, ui-error>;
    /// How a styled piece's text is drawn where the client can: Desktop draws no strikethrough
    /// and phones no monospace.
    flags piece-style {
@@ -359,7 +366,8 @@ interface ui-handler {
    /// already knows and calls `decorator.invalidate` once it learns more.
    render: func(tag: u32, id: snowflake) -> option<rendered>;
    /// Whether `conditional` action `tag` shows for `message`, asked as its menu or hover bar
-   /// opens, or whether `hide-hover-buttons` `tag` applies to it.
+   /// opens, or whether `hide-hover-buttons`, `add-edited-click` or `skip-edit-last` `tag`
+   /// applies to it.
    action-visible: func(tag: u32, message: borrow<message>) -> bool;
    /// `child` is the index of the submenu row pressed, if one was.
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);

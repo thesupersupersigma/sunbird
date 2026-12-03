@@ -73,6 +73,7 @@ pub use platform::{
    IconSpec,
    Look,
    LookError,
+   MessageGate,
    MountSlot,
    Notice,
    Align,
@@ -603,6 +604,19 @@ pub fn wasm_sticker_pick(sticker: u64, channel: Option<u64>) -> bool {
 #[must_use]
 pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
    wasm::actions::double_tapped(message, modifiers)
+}
+
+/// The first wasm plugin gate of kind `gate` that answers true for `message`,
+/// the message's JSON. Blocks on each plugin in turn.
+#[must_use]
+pub fn wasm_gated(gate: MessageGate, message: &str) -> Option<u64> {
+   wasm::actions::gated(gate, message)
+}
+
+/// Sends a press on `message` to gate `gate`'s plugin, through
+/// `on-message-action`.
+pub fn wasm_gate_press(gate: u64, message: &str) {
+   wasm::actions::press_gate(gate, message);
 }
 
 /// Passes what the user did on wasm page `page` to the plugin that opened it.

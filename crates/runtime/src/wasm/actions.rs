@@ -23,6 +23,7 @@ use crate::{
    ChoiceSpec,
    Gesture,
    IconSpec,
+   MessageGate,
    TapModifiers,
    WasmAction,
    wasm::{
@@ -33,7 +34,9 @@ use crate::{
          Lease,
       },
       imports::{
+         Mounted,
          icon_uri,
+         next_id,
          refusal,
       },
       lock,
@@ -481,9 +484,14 @@ pub fn hover(message: &str) -> crate::Hover {
 }
 
 pub fn press(id: u64, child: Option<u32>, message: &str) {
-   let Some((session, tag)) = registered(id) else {
-      return;
-   };
+   if let Some((session, tag)) = registered(id) {
+      run_message_action(&session, tag, child, message);
+   }
+}
+
+/// `on-message-action` from `session`'s plugin for `tag`, run on its own
+/// thread.
+fn run_message_action(session: &Arc<Session>, tag: u32, child: Option<u32>, message: &str) {
    let lease = lease_of(message);
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
@@ -501,4 +509,95 @@ pub fn press(id: u64, child: Option<u32>, message: &str) {
          pressed
       })
    }));
+}
+
+/// A plugin's `ui.skip-edit-last` or `ui.add-edited-click`, answered per
+/// message through `action-visible` with its tag.
+#[derive(Clone)]
+struct Gate {
+   id:      u64,
+   kind:    MessageGate,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+/// Holds the list while it turns the platform's gate on, like [`add_tap`].
+fn register_gate(
+   id: u64,
+   kind: MessageGate,
+   session: Weak<Session>,
+   tag: u32,
+) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut gates = lock(&GATES);
+   if !gates.iter().any(|gate| gate.kind == kind) {
+      platform.message_gate(kind, true).map_err(refusal)?;
+   }
+   gates.push(Gate {
+      id,
+      kind,
+      session,
+      tag,
+   });
+   drop(gates);
+   Ok(())
+}
+
+impl Guest {
+   pub(crate) fn add_gate(
+      &mut self,
+      kind: MessageGate,
+      tag: u32,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      register_gate(id, kind, self.session.clone(), tag)?;
+      self.table.push(Mounted::Gate(id)).map_err(|_| {
+         remove_gate(id);
+         ui::UiError::Failed
+      })
+   }
+}
+
+pub(crate) fn remove_gate(id: u64) {
+   let mut gates = lock(&GATES);
+   let Some(at) = gates.iter().position(|gate| gate.id == id) else {
+      return;
+   };
+   let kind = gates.remove(at).kind;
+   if !gates.iter().any(|gate| gate.kind == kind)
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.message_gate(kind, false);
+   }
+}
+
+#[must_use]
+pub fn gated(kind: MessageGate, message: &str) -> Option<u64> {
+   let gates = lock(&GATES)
+      .iter()
+      .filter(|gate| gate.kind == kind)
+      .cloned()
+      .collect::<Vec<_>>();
+   if gates.is_empty() {
+      return None;
+   }
+   let lease = lease_of(message);
+   let hit = gates.into_iter().find_map(|gate| {
+      let session = gate.session.upgrade()?;
+      asks_visible(&session, gate.tag, &lease).then_some(gate.id)
+   });
+   lease.end();
+   hit
+}
+
+pub fn press_gate(id: u64, message: &str) {
+   let gate = lock(&GATES)
+      .iter()
+      .find(|gate| gate.id == id)
+      .and_then(|gate| Some((gate.session.upgrade()?, gate.tag)));
+   if let Some((session, tag)) = gate {
+      run_message_action(&session, tag, None, message);
+   }
 }

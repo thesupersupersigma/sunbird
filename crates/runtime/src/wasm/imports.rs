@@ -1457,6 +1457,7 @@ pub enum Mounted {
    Page(u64),
    FolderIcon(u64),
    HoverHider(u64),
+   Gate(u64),
 }
 
 impl Mounted {
@@ -1484,6 +1485,7 @@ impl Drop for Mounted {
          Self::MessageItems(id) => actions::remove_item_filter(id),
          Self::HoverHider(id) => actions::remove_hider(id),
          Self::ChatAction(id) => chats::remove(id),
+         Self::Gate(id) => actions::remove_gate(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -1995,6 +1997,14 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::DoubleTap(id))
          .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn add_edited_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      self.add_gate(crate::MessageGate::EditedClick, tag)
+   }
+
+   fn skip_edit_last(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      self.add_gate(crate::MessageGate::SkipEditLast, tag)
    }
 
    fn set_folder_icon(
