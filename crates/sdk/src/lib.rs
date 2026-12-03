@@ -168,5 +168,11 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// Any piece or tint draws the message's media (images, emoji, stickers, embeds) gray until
+      /// hovered, on Windows Desktop. The id is the message's.
+      GrayscaleMedia = "grayscale-media",
+      /// Each piece's text is the id of an attachment on the message to draw gray until hovered,
+      /// on Windows Desktop. The id is the message's.
+      GrayscaleAttachments = "grayscale-attachments",
    }
 }

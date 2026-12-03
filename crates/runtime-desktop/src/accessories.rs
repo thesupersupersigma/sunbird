@@ -698,6 +698,7 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
    if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
+   crate::grayscale::wrap_row(sret, message_id);
    double_click::wrap_row(sret, message_id);
    if !active() {
       return;

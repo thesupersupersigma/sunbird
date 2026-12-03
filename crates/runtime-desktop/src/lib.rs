@@ -31,6 +31,7 @@ mod gateway_send;
 mod gpui;
 mod gpui_font;
 mod gpui_theme;
+mod grayscale;
 mod headers;
 mod health;
 mod holds;
@@ -1409,6 +1410,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent | Decoration::MessageHeader => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},
+      Decoration::GrayscaleMedia | Decoration::GrayscaleAttachments => grayscale::redecorate(id),
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart

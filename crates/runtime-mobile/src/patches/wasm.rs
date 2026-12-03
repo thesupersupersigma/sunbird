@@ -129,7 +129,11 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       Decoration::MemberName => Some(Target::Member),
       Decoration::AuthorName => Some(Target::Author),
       Decoration::ProfileSection => Some(Target::Profile),
-      Decoration::ChannelStart | Decoration::ChannelEnd | Decoration::ServerTooltip => None,
+      Decoration::ChannelStart
+      | Decoration::ChannelEnd
+      | Decoration::ServerTooltip
+      | Decoration::GrayscaleMedia
+      | Decoration::GrayscaleAttachments => None,
    }
 }
 

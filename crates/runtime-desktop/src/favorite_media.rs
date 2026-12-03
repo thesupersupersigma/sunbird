@@ -121,6 +121,8 @@ static STAR_VTABLE: RcFnVtbl = RcFnVtbl {
    drop_in_place: drop_star as *const c_void,
    ..RcFnVtbl::for_u64(call_star as *const c_void)
 };
+/// The closure of a gray attachment's fingerprint layer, over an unused `u64`.
+static GRAY_VTABLE: RcFnVtbl = RcFnVtbl::for_u64(call_gray as *const c_void);
 
 /// The attachment renderer's arguments while it runs on this thread.
 #[derive(Clone, Copy)]
@@ -663,7 +665,24 @@ extern "C" fn render(
       )
    };
    RENDERING_MEDIA.set(outer);
-   result
+   let found = FOUND.get();
+   // SAFETY: the renderer borrows a live MediaItem with the URL the locator
+   // bounded, and returned its tile's node.
+   unsafe {
+      match (found, found.and_then(|found| found.poster.as_ref())) {
+         (Some(found), Some(poster))
+            if !item.is_null()
+               && http_string(item.add(found.url))
+                  .is_some_and(|url| crate::grayscale::attachment(message as u64, url)) =>
+         {
+            let key = format!("sunbird-gray-{message:x}-{index}");
+            gpui::alloc_rc_u64(0).map_or(result, |rc| {
+               push_component(result, &key, rc, &GRAY_VTABLE, poster)
+            })
+         },
+         _ => result,
+      }
+   }
 }
 
 /// Discord's GIF star for `metadata`, shown as if hovered, in a layer over the
@@ -889,9 +908,26 @@ unsafe fn add_poster_star(node: usize, media: Media, found: &FavoriteMedia) -> O
    let key = format!("sunbird-star-{:x}", key(&star.favorite.src));
    // Discord frees the `Rc`, and drops the Star through `STAR_VTABLE`.
    let rc = gpui::alloc_rc_u64(Box::into_raw(star) as u64)?;
+   // SAFETY: `node` is a media node Discord is building.
+   Some(unsafe { push_component(node, &key, rc, &STAR_VTABLE, poster) })
+}
+
+/// Pushes a component keyed `key` into the media node `node`, whose element
+/// Discord gets from `vtable`'s call on `rc`.
+///
+/// # Safety
+///
+/// `node` is a live media node, and `vtable` takes `rc`'s value.
+unsafe fn push_component(
+   node: usize,
+   key: &str,
+   rc: *mut gpui::RcInner,
+   vtable: &'static RcFnVtbl,
+   poster: &PosterStar,
+) -> usize {
    let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
    // SAFETY: the locator checked these; the component takes the Rc and node,
-   // and the push moves the `element_size`-byte component into the cover.
+   // and the push moves the `element_size`-byte component into `node`.
    unsafe {
       let fallback =
          std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(poster.node_new)();
@@ -900,14 +936,28 @@ unsafe fn add_poster_star(node: usize, media: Media, found: &FavoriteMedia) -> O
          key.as_ptr(),
          key.len(),
          rc,
-         &raw const STAR_VTABLE,
+         vtable,
          fallback,
       );
-      Some(std::mem::transmute::<usize, PushFn>(poster.push)(
-         node,
-         element.as_mut_ptr(),
-      ))
+      std::mem::transmute::<usize, PushFn>(poster.push)(node, element.as_mut_ptr())
    }
+}
+
+/// `Fn::call` for a gray attachment: a fingerprint over the whole tile.
+unsafe extern "C" fn call_gray(
+   out: *mut RawAnyElement,
+   _data: *const u64,
+   _window: usize,
+   _app: usize,
+) -> *mut RawAnyElement {
+   // Discord needs an element back.
+   if let Some(element) =
+      crate::grayscale::mark_layer(0.0).or_else(|| gpui::div_any(gpui::raw_div()?))
+   {
+      // SAFETY: `out` is Discord's AnyElement return slot.
+      unsafe { out.write(element) };
+   }
+   out
 }
 
 unsafe extern "C" fn drop_star(data: *mut *mut Star) {

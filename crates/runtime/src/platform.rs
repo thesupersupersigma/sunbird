@@ -174,6 +174,11 @@ pub enum Decoration {
    ServerTooltip,
    /// A titled section on phone profiles, by user id.
    ProfileSection,
+   /// Draws a message's media gray until hovered, by message id.
+   GrayscaleMedia,
+   /// Draws the attachments whose ids the pieces name gray until hovered, by
+   /// message id.
+   GrayscaleAttachments,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
