@@ -383,6 +383,34 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "chat-actions-handler",
+         grant:   None,
+         methods: &["chat_action_visible", "chat_action"],
+         items:   quote! {
+            /// Whether a `conditional` chat action shows on `chat`.
+            fn chat_action_visible(_tag: Tag, _chat: #imports::ui::Chat) -> bool {
+               true
+            }
+
+            async fn chat_action(_tag: Tag, _chat: #imports::ui::Chat) {}
+         },
+         forward: quote! {
+            impl #handlers::chat_actions_handler::Guest for SunbirdExports {
+               fn chat_action_visible(tag: u32, chat: #imports::ui::Chat) -> bool {
+                  Tag::try_from(tag)
+                     .is_ok_and(|tag| <#ty as Plugin>::chat_action_visible(tag, chat))
+               }
+
+               async fn on_chat_action(tag: u32, chat: #imports::ui::Chat) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::chat_action(tag, chat).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

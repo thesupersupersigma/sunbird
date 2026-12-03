@@ -403,6 +403,34 @@ pub struct Hover {
    pub buttons: Vec<WasmAction>,
 }
 
+/// A wasm plugin's row in the menus of chats and users.
+#[derive(Clone, Debug)]
+pub struct WasmChatAction {
+   pub id:          u64,
+   pub row:         ChoiceSpec,
+   /// Shown only where [`crate::wasm_chat_action_visible`] says so.
+   pub conditional: bool,
+}
+
+/// What a chat menu opened on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChatKind {
+   Channel,
+   Thread,
+   Dm,
+   GroupDm,
+   User,
+}
+
+/// The chat a menu opened on, and the ids known for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChatTarget {
+   pub kind:    ChatKind,
+   pub channel: Option<u64>,
+   pub guild:   Option<u64>,
+   pub user:    Option<u64>,
+}
+
 /// Why a theme or font change did not happen.
 #[derive(Clone, Debug)]
 pub enum LookError {
@@ -698,6 +726,13 @@ pub trait Platform: Sync {
    fn hide_message_items(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
+
+   /// Adds `action`'s row to chat menus, refused where they can't take it.
+   fn chat_action_added(&self, _action: &WasmChatAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn chat_action_removed(&self, _action: u64) {}
 
    /// Whether wasm plugins take `picker`'s presses, through
    /// [`crate::wasm_emoji_pick`] and [`crate::wasm_sticker_pick`].

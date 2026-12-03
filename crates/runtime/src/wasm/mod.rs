@@ -15,6 +15,7 @@
 pub mod actions;
 pub mod appearance;
 mod bindings;
+pub mod chats;
 pub mod decorations;
 pub mod endpoint;
 pub mod entities;
@@ -207,6 +208,7 @@ pub struct Exports {
    settings:      Option<handlers::settings_handler::Guest>,
    ui:            Option<handlers::ui_handler::Guest>,
    message_items: Option<handlers::message_items_handler::Guest>,
+   chat_actions:  Option<handlers::chat_actions_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -235,6 +237,7 @@ impl Exports {
          settings:      optional!(settings_handler),
          ui:            optional!(ui_handler),
          message_items: optional!(message_items_handler),
+         chat_actions:  optional!(chat_actions_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),

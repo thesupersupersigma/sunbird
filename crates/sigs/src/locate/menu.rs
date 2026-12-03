@@ -22,6 +22,7 @@ use crate::{
 use crate::{
    index::{
       Func,
+      Funcs,
       flow::{
          self,
          Regs,
@@ -754,12 +755,25 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
 /// `MenuItem::Action`'s arm does, and every match must agree.
 #[cfg(desktop_locators)]
 pub fn item_drop(ix: &Index<'_>, layout: &MenuLayout) -> Found<usize> {
+   only(
+      tidies(ix, layout)
+         .into_iter()
+         .map(|(_, drop)| drop)
+         .collect(),
+      "MenuItem drop",
+   )
+}
+
+/// Each `(tidy-up, drop)` [`item_drop`] finds.
+#[cfg(desktop_locators)]
+fn tidies(ix: &Index<'_>, layout: &MenuLayout) -> Vec<(usize, usize)> {
    const ANCHORS: [&[u8]; 2] = [b"GroupDMUserContextMenu", b"COPY_ID_THREAD"];
    const TIDY: usize = 0x1000;
    const NEAR: usize = 6;
    const DROP: usize = 0x400;
-   let item = ix.isa.arg(0).ok_or("ISA has no argument registers")?;
-   let props = isize::try_from(layout.props).map_err(|err| err.to_string())?;
+   let (Some(item), Ok(props)) = (ix.isa.arg(0), isize::try_from(layout.props)) else {
+      return Vec::new();
+   };
    let drops_props = |callee: usize| {
       ix.func(callee)
          .ok()
@@ -806,12 +820,244 @@ pub fn item_drop(ix: &Index<'_>, layout: &MenuLayout) -> Found<usize> {
                && matches!(regs[near][usize::from(item)], Val::Stack(_))
                && drops_props(callee)
             {
-               found.push(callee);
+               found.push((tidy, callee));
             }
          }
       }
    }
-   only(found, "MenuItem drop")
+   found
+}
+
+/// A chat menu's builder and how many integer arguments it takes.
+#[derive(
+   Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct ChatBuilder {
+   pub func: usize,
+   pub args: usize,
+}
+
+/// The menus of server channels, group DMs and users, which each build a
+/// `Vec<MenuItem>` and hand it to one tidy-up.
+#[derive(
+   Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct ChatMenus {
+   /// `(out, &mut Vec<MenuItem>)`, which drops doubled and end separators.
+   pub tidy:     usize,
+   /// Channels, threads and categories in a server: `(out, channel_id, ..)`.
+   pub channel:  ChatBuilder,
+   /// Group DM rows: `(out, channel_id, ..)`.
+   pub group_dm: ChatBuilder,
+   /// Users anywhere, DM rows included: `(out, user_id, ..)`.
+   pub user:     ChatBuilder,
+   /// The user menu's argument pointing at its input.
+   pub input:    usize,
+   /// Where the input holds the DM channel's id, an `Option<ChannelId>`'s
+   /// payload, the tag in the word before it.
+   pub dm:       usize,
+}
+
+/// The chat menu builders, by the strings only they load among the callers of
+/// the tidy-up [`item_drop`] walks, and the ids they take.
+///
+/// The channel and group DM builders take their channel's id by value as
+/// their first argument after the return slot, which both pass on unchanged
+/// to the same callees (mute state, read state). The user builder hands its
+/// input's DM channel to one of those callees, and its user id to the row
+/// that opens a DM ("message-user"). x86-64 only.
+#[cfg(desktop_locators)]
+pub fn chat_menus<'ix>(ix: &'ix Index<'ix>, layout: &MenuLayout) -> Found<ChatMenus> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("chat menus are only decoded on x86-64".to_owned());
+   }
+   let tidy = only(
+      tidies(ix, layout)
+         .into_iter()
+         .map(|(tidy, _)| tidy)
+         .collect(),
+      "menu tidy-up",
+   )?;
+   // The group DM menu reaches the tidy-up through a lone `jmp` shared with
+   // other menus.
+   let thunk = |at: usize| {
+      ix.image.read(at, 5).is_some_and(|code| {
+         code[0] == 0xE9
+            && i32::from_le_bytes([code[1], code[2], code[3], code[4]])
+               .try_into()
+               .is_ok_and(|rel: isize| (at + 5).checked_add_signed(rel) == Some(tidy))
+      })
+   };
+   let reaches = |func: &Func<'_>| {
+      func
+         .calls()
+         .into_iter()
+         .any(|callee| callee == tidy || thunk(callee))
+   };
+   let builder = |funcs: Funcs<'ix>, what: &str| -> Found<(Func<'ix>, ChatBuilder)> {
+      let func = funcs.filter(|func| reaches(func)).one(what)?;
+      let args = crate::locate::stack_arity(ix, &func).unwrap_or(4);
+      if args > CHAT_ARGS {
+         return Err(format!("{what} {:#x} takes {args} arguments", func.start));
+      }
+      Ok((func, ChatBuilder {
+         func: func.start,
+         args,
+      }))
+   };
+   let (channel, channel_at) = builder(ix.literal(b"COPY_ID_THREAD"), "channel menu")?;
+   let (group_dm, group_dm_at) = builder(
+      ix.literal(b"EDIT_GDM").and(&ix.literal(b"LEAVE_GROUP_DM")),
+      "group DM menu",
+   )?;
+   let (user, user_at) = builder(ix.literal(b"GroupDMUserContextMenu"), "user menu")?;
+
+   let id = ix.isa.arg(1).ok_or("ISA has no argument registers")?;
+   let shared = calls_with(ix, &channel.steps(), id)
+      .intersection(&calls_with(ix, &group_dm.steps(), id))
+      .copied()
+      .collect::<HashSet<_>>();
+   if shared.is_empty() {
+      return Err("the channel and group DM menus pass their id to no shared callee".to_owned());
+   }
+   let steps = user.steps();
+   let (input, dm) = user_dm(ix, &steps, user_at.args, &shared)?;
+   if !message_row_takes(ix, &steps, id) {
+      return Err(format!(
+         "user menu {:#x}: its Message row doesn't take the user id",
+         user.start
+      ));
+   }
+   Ok(ChatMenus {
+      tidy,
+      channel: channel_at,
+      group_dm: group_dm_at,
+      user: user_at,
+      input,
+      dm,
+   })
+}
+
+/// The most arguments a chat menu detour forwards: 4 registers and 4 stack
+/// words.
+#[cfg(desktop_locators)]
+const CHAT_ARGS: usize = 8;
+
+/// The callees `steps` call with `value`, as it was on entry, in the first
+/// argument after the return slot.
+#[cfg(desktop_locators)]
+fn calls_with(ix: &Index<'_>, steps: &[Step], value: Reg) -> HashSet<usize> {
+   let mut callees = HashSet::new();
+   let Some(id) = ix.isa.arg(1) else {
+      return callees;
+   };
+   flow::follow(ix.isa, steps, value, |step, holds| {
+      if let Op::Call(callee) = step.op
+         && holds(id)
+      {
+         callees.insert(callee);
+      }
+   });
+   callees
+}
+
+/// The user menu's input argument and the offset of the DM channel id in it:
+/// the field it passes to one of `shared`, the callees taking a channel id.
+#[cfg(desktop_locators)]
+fn user_dm(
+   ix: &Index<'_>,
+   steps: &[Step],
+   args: usize,
+   shared: &HashSet<usize>,
+) -> Found<(usize, usize)> {
+   let regs = regs_of(ix, steps);
+   let first = crate::locate::first_stack_arg(ix.isa);
+   let width = isize::try_from(ix.image.pointer_width).map_err(|err| err.to_string())?;
+   let in_regs = (0..CHAT_ARGS)
+      .take_while(|&n| ix.isa.arg(n).is_some())
+      .count();
+   // Where each argument is first in a register: on entry, or once loaded
+   // from its stack slot.
+   let pointers = |input: usize| {
+      ix.isa.arg(input).map_or_else(
+         || {
+            let slot = first + isize::try_from(input - in_regs).unwrap_or(isize::MAX) * width;
+            steps
+               .iter()
+               .zip(&regs)
+               .enumerate()
+               .filter_map(|(at, (step, regs))| {
+                  match step.op {
+                     Op::Load {
+                        reg,
+                        base,
+                        offset,
+                        size: 8,
+                     } if matches!(regs[usize::from(base)], Val::Stack(sp) if sp + offset == slot) => {
+                        Some((at + 1, reg))
+                     },
+                     _ => None,
+                  }
+               })
+               .collect()
+         },
+         |reg| vec![(0, reg)],
+      )
+   };
+   let mut found = Vec::new();
+   for input in 2..args {
+      for (from, pointer) in pointers(input) {
+         let mut fields = Vec::new();
+         let mut at = from;
+         flow::follow(ix.isa, &steps[from..], pointer, |step, holds| {
+            at += 1;
+            if let Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } = step.op
+               && holds(base)
+               && let Ok(offset) = usize::try_from(offset)
+            {
+               fields.push((at, reg, offset));
+            }
+         });
+         for (after, reg, offset) in fields {
+            // An `Option<ChannelId>`, its tag in the word before.
+            if offset >= 8 && !calls_with(ix, &steps[after..], reg).is_disjoint(shared) {
+               found.push((input, offset));
+            }
+         }
+      }
+   }
+   only(found, "user menu DM channel")
+}
+
+/// Whether the user menu's "message-user" row, which opens a DM with the
+/// user, is built just after a call taking `id` as it was on entry.
+#[cfg(desktop_locators)]
+fn message_row_takes(ix: &Index<'_>, steps: &[Step], id: Reg) -> bool {
+   /// How many steps before the row's id its constructor runs.
+   const NEAR: usize = 12;
+   let Some(row) = ix.isa.arg(2) else {
+      return false;
+   };
+   let message_user = ix.text(b"message-user");
+   let Some(opens_dm) = steps.iter().position(
+      |step| matches!(step.op, Op::Addr { target, .. } if message_user.contains(&target)),
+   ) else {
+      return false;
+   };
+   let mut captures = HashSet::new();
+   flow::follow(ix.isa, steps, id, |step, holds| {
+      if matches!(step.op, Op::Call(_)) && holds(row) {
+         captures.insert(step.at);
+      }
+   });
+   steps[opens_dm.saturating_sub(NEAR)..opens_dm]
+      .iter()
+      .any(|step| captures.contains(&step.at))
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its

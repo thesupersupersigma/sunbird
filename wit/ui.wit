@@ -174,6 +174,19 @@ interface ui {
    /// Dropping it takes the row down.
    resource action;
 
+   /// What a chat menu opened on. `channel` covers a server's channels and categories, `user` a
+   /// user's menu anywhere but a DM row.
+   enum chat-kind { channel, thread, dm, group-dm, user }
+
+   /// The chat a menu opened on, with the ids Discord gave it: `dm` has its channel and user,
+   /// `user` only the user, the rest their channel and, in a server, its guild.
+   record chat {
+      kind: chat-kind,
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+      user: option<snowflake>,
+   }
+
    /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end` under
    /// its ends, like a song's elapsed and total time.
    record panel-progress {
@@ -234,6 +247,10 @@ interface ui {
    /// `MessageItem` names, and stay strings so a new one never changes this interface. Desktop
    /// only.
    hide-message-items: func(tag: u32) -> result<mounted, ui-error>;
+   /// A row at the end of the menus of channels, threads, DMs, group DMs and users. When
+   /// `conditional`, `chat-actions-handler.chat-action-visible` decides per chat; a press runs
+   /// `chat-actions-handler.on-chat-action`. Desktop only.
+   add-chat-action: func(tag: u32, row: choice, conditional: bool) -> result<mounted, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
    /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
    /// Desktop draws none.
@@ -321,4 +338,14 @@ interface message-items-handler {
    /// The ids of Discord's rows to leave out of `message`'s menu. Ids the menu doesn't have are
    /// ignored. Asked on Discord's UI thread on Desktop, so it answers from what the plugin knows.
    hidden-items: func(tag: u32, message: borrow<message>) -> list<string>;
+}
+
+/// What `ui.add-chat-action` asks.
+interface chat-actions-handler {
+   use ui.{chat};
+
+   /// Whether `conditional` chat action `tag` shows on `chat`. Asked on Discord's UI thread on
+   /// Desktop, so it answers from what the plugin knows.
+   chat-action-visible: func(tag: u32, chat: chat) -> bool;
+   on-chat-action: async func(tag: u32, chat: chat);
 }

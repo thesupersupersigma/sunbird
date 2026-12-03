@@ -80,7 +80,7 @@ impl ui::HostAction for Guest {
 impl Guest {
    /// `choice` for the platform, refused when its icon is on a host the
    /// plugin has no grant for.
-   fn choice(&self, choice: ui::Choice) -> Result<ChoiceSpec, ui::UiError> {
+   pub(crate) fn choice(&self, choice: ui::Choice) -> Result<ChoiceSpec, ui::UiError> {
       if choice
          .icon
          .as_ref()

@@ -256,6 +256,9 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
 pub static MENU_ITEM_DROP: Locator<usize> = Locator::new("menu::item_drop", |ix| {
    menu::item_drop(ix, &MESSAGE_CONTEXT_MENU.get(ix)?.layout)
 });
+pub static CHAT_MENUS: Locator<menu::ChatMenus> = Locator::new("menu::chat_menus", |ix| {
+   menu::chat_menus(ix, &MESSAGE_CONTEXT_MENU.get(ix)?.layout)
+});
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
@@ -329,6 +332,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ANIMATION_FRAME,
       &MESSAGE_CONTEXT_MENU,
       &MENU_ITEM_DROP,
+      &CHAT_MENUS,
       &DM_ROW,
       &MODAL,
       #[cfg(target_os = "linux")]

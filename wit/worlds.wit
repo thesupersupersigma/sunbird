@@ -61,6 +61,7 @@ world plugin {
    export settings-handler;
    export ui-handler;
    export message-items-handler;
+   export chat-actions-handler;
    export commands-handler;
    export gateway-handler;
    export rewrite-handler;
