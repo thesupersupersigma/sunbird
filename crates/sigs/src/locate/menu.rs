@@ -37,6 +37,7 @@ use crate::{
       seeded_steps,
    },
    one,
+   only,
 };
 
 /// `MenuItem::Submenu`, from the constructor Discord's own submenus ("Create
@@ -736,6 +737,81 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
       separator_tag: separator_tag(ix, &push, &layout),
       layout,
    })
+}
+
+/// `drop_in_place::<MenuItem>`, which lets a menu leave out items it built.
+///
+/// The user and channel menus (the builders loading `GroupDMUserContextMenu`
+/// and `COPY_ID_THREAD`) hand their items to one tidy-up that drops each
+/// separator it doesn't keep, right after testing the item's tag:
+///
+/// ```text
+/// cmp dword ptr [item], separator_tag; jne keep
+/// mov rcx, <the item's copy on the stack>; call drop
+/// ```
+///
+/// The drop is the callee that passes `&item.props` on, which only
+/// `MenuItem::Action`'s arm does, and every match must agree.
+#[cfg(desktop_locators)]
+pub fn item_drop(ix: &Index<'_>, layout: &MenuLayout) -> Found<usize> {
+   const ANCHORS: [&[u8]; 2] = [b"GroupDMUserContextMenu", b"COPY_ID_THREAD"];
+   const TIDY: usize = 0x1000;
+   const NEAR: usize = 6;
+   const DROP: usize = 0x400;
+   let item = ix.isa.arg(0).ok_or("ISA has no argument registers")?;
+   let props = isize::try_from(layout.props).map_err(|err| err.to_string())?;
+   let drops_props = |callee: usize| {
+      ix.func(callee)
+         .ok()
+         .filter(|func| func.size() <= DROP)
+         .is_some_and(|func| {
+            let steps = seeded_steps(ix, func.flat_steps(), &[(item, 0)]);
+            let regs = regs_of(ix, &steps);
+            steps.iter().zip(&regs).any(|(step, regs)| {
+               matches!(step.op, Op::Call(_)) && arg_offset(regs[usize::from(item)]) == Some(props)
+            })
+         })
+   };
+   let mut tidies = ANCHORS
+      .iter()
+      .flat_map(|anchor| {
+         ix.literal(anchor)
+            .iter()
+            .flat_map(Func::calls)
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   tidies.sort_unstable();
+   tidies.dedup();
+   let mut found = Vec::new();
+   for tidy in tidies {
+      let Some(func) = ix.func(tidy).ok().filter(|func| func.size() <= TIDY) else {
+         continue;
+      };
+      let steps = func.flat_steps();
+      let regs = regs_of(ix, &steps);
+      for (at, step) in steps.iter().enumerate() {
+         let (Op::Cmp { value, .. }
+         | Op::CmpMem {
+            offset: 0, value, ..
+         }) = step.op
+         else {
+            continue;
+         };
+         if value >= 0x10 || value == layout.action_tag {
+            continue;
+         }
+         for near in at + 1..steps.len().min(at + 1 + NEAR) {
+            if let Op::Call(callee) = steps[near].op
+               && matches!(regs[near][usize::from(item)], Val::Stack(_))
+               && drops_props(callee)
+            {
+               found.push(callee);
+            }
+         }
+      }
+   }
+   only(found, "MenuItem drop")
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its

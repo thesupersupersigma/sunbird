@@ -617,6 +617,16 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| menu::message_context_menu(ix).map(|menu| format!("{menu:x?}")),
    },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "menu item drop",
+      families: DESKTOP,
+      run:      |ix| {
+         menu::message_context_menu(ix)
+            .and_then(|menu| menu::item_drop(ix, &menu.layout))
+            .map(|func| format!("{func:#x}"))
+      },
+   },
    Locator {
       name:     "menu submenu",
       families: DESKTOP,
