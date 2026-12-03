@@ -743,7 +743,7 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
 /// `drop_in_place::<MenuItem>`, which lets a menu leave out items it built.
 ///
 /// The user and channel menus (the builders loading `GroupDMUserContextMenu`
-/// and `COPY_ID_THREAD`) hand their items to one tidy-up that drops each
+/// and `COPY_ID_THREAD`) hand their items to a tidy-up that drops each
 /// separator it doesn't keep, right after testing the item's tag:
 ///
 /// ```text
@@ -768,6 +768,31 @@ pub fn item_drop(ix: &Index<'_>, layout: &MenuLayout) -> Found<usize> {
 #[cfg(desktop_locators)]
 fn tidies(ix: &Index<'_>, layout: &MenuLayout) -> Vec<(usize, usize)> {
    const ANCHORS: [&[u8]; 2] = [b"GroupDMUserContextMenu", b"COPY_ID_THREAD"];
+   let mut tidies = ANCHORS
+      .iter()
+      .flat_map(|anchor| {
+         ix.literal(anchor)
+            .iter()
+            .flat_map(Func::calls)
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   tidies.sort_unstable();
+   tidies.dedup();
+   tidies
+      .into_iter()
+      .flat_map(|tidy| {
+         tidy_drops(ix, layout, tidy)
+            .into_iter()
+            .map(move |drop| (tidy, drop))
+      })
+      .collect()
+}
+
+/// The drops `tidy` calls on an item right after testing its tag for a
+/// separator: none when it's no tidy-up.
+#[cfg(desktop_locators)]
+fn tidy_drops(ix: &Index<'_>, layout: &MenuLayout, tidy: usize) -> Vec<usize> {
    const TIDY: usize = 0x1000;
    const NEAR: usize = 6;
    const DROP: usize = 0x400;
@@ -786,65 +811,53 @@ fn tidies(ix: &Index<'_>, layout: &MenuLayout) -> Vec<(usize, usize)> {
             })
          })
    };
-   let mut tidies = ANCHORS
-      .iter()
-      .flat_map(|anchor| {
-         ix.literal(anchor)
-            .iter()
-            .flat_map(Func::calls)
-            .collect::<Vec<_>>()
-      })
-      .collect::<Vec<_>>();
-   tidies.sort_unstable();
-   tidies.dedup();
    let mut found = Vec::new();
-   for tidy in tidies {
-      let Some(func) = ix.func(tidy).ok().filter(|func| func.size() <= TIDY) else {
+   let Some(func) = ix.func(tidy).ok().filter(|func| func.size() <= TIDY) else {
+      return found;
+   };
+   let steps = func.flat_steps();
+   let regs = regs_of(ix, &steps);
+   for (at, step) in steps.iter().enumerate() {
+      let (Op::Cmp { value, .. }
+      | Op::CmpMem {
+         offset: 0, value, ..
+      }) = step.op
+      else {
          continue;
       };
-      let steps = func.flat_steps();
-      let regs = regs_of(ix, &steps);
-      for (at, step) in steps.iter().enumerate() {
-         let (Op::Cmp { value, .. }
-         | Op::CmpMem {
-            offset: 0, value, ..
-         }) = step.op
-         else {
-            continue;
-         };
-         if value >= 0x10 || value == layout.action_tag {
-            continue;
-         }
-         for near in at + 1..steps.len().min(at + 1 + NEAR) {
-            if let Op::Call(callee) = steps[near].op
-               && matches!(regs[near][usize::from(item)], Val::Stack(_))
-               && drops_props(callee)
-            {
-               found.push((tidy, callee));
-            }
+      if value >= 0x10 || value == layout.action_tag {
+         continue;
+      }
+      for near in at + 1..steps.len().min(at + 1 + NEAR) {
+         if let Op::Call(callee) = steps[near].op
+            && matches!(regs[near][usize::from(item)], Val::Stack(_))
+            && drops_props(callee)
+         {
+            found.push(callee);
          }
       }
    }
    found
 }
 
-/// A chat menu's builder and how many integer arguments it takes.
+/// A chat menu's builder, how many integer arguments it takes, and the
+/// tidy-up it hands its `Vec<MenuItem>` to.
 #[derive(
    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct ChatBuilder {
    pub func: usize,
    pub args: usize,
+   /// `(out, &mut Vec<MenuItem>)`, which drops doubled and end separators.
+   pub tidy: usize,
 }
 
 /// The menus of server channels, group DMs and users, which each build a
-/// `Vec<MenuItem>` and hand it to one tidy-up.
+/// `Vec<MenuItem>` and hand it to a tidy-up.
 #[derive(
    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct ChatMenus {
-   /// `(out, &mut Vec<MenuItem>)`, which drops doubled and end separators.
-   pub tidy:     usize,
    /// Channels, threads and categories in a server: `(out, channel_id, ..)`.
    pub channel:  ChatBuilder,
    /// Group DM rows: `(out, channel_id, ..)`.
@@ -858,8 +871,8 @@ pub struct ChatMenus {
    pub dm:       usize,
 }
 
-/// The chat menu builders, by the strings only they load among the callers of
-/// the tidy-up [`item_drop`] walks, and the ids they take.
+/// The chat menu builders, by the strings only they load among the functions
+/// calling a tidy-up like the one [`item_drop`] walks, and the ids they take.
 ///
 /// The channel and group DM builders take their channel's id by value as
 /// their first argument after the return slot, which both pass on unchanged
@@ -871,38 +884,48 @@ pub fn chat_menus<'ix>(ix: &'ix Index<'ix>, layout: &MenuLayout) -> Found<ChatMe
    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
       return Err("chat menus are only decoded on x86-64".to_owned());
    }
-   let tidy = only(
-      tidies(ix, layout)
-         .into_iter()
-         .map(|(tidy, _)| tidy)
-         .collect(),
-      "menu tidy-up",
-   )?;
-   // The group DM menu reaches the tidy-up through a lone `jmp` shared with
-   // other menus.
-   let thunk = |at: usize| {
-      ix.image.read(at, 5).is_some_and(|code| {
-         code[0] == 0xE9
-            && i32::from_le_bytes([code[1], code[2], code[3], code[4]])
-               .try_into()
-               .is_ok_and(|rel: isize| (at + 5).checked_add_signed(rel) == Some(tidy))
-      })
+   // Some menus reach their tidy-up through a lone `jmp` shared with others.
+   let past_thunk = |at: usize| {
+      ix.image
+         .read(at, 5)
+         .filter(|code| code[0] == 0xE9)
+         .and_then(|code| {
+            isize::try_from(i32::from_le_bytes([code[1], code[2], code[3], code[4]])).ok()
+         })
+         .and_then(|rel| (at + 5).checked_add_signed(rel))
+         .unwrap_or(at)
    };
-   let reaches = |func: &Func<'_>| {
-      func
-         .calls()
-         .into_iter()
-         .any(|callee| callee == tidy || thunk(callee))
+   // 2383 builds the tidy-up twice: the user menu calls one copy, the channel
+   // and group DM menus the other.
+   let tidy_of = |func: &Func<'_>| {
+      let mut callees = func.calls().into_iter().map(past_thunk).collect::<Vec<_>>();
+      callees.sort_unstable();
+      callees.dedup();
+      callees.retain(|&callee| !tidy_drops(ix, layout, callee).is_empty());
+      callees
    };
    let builder = |funcs: Funcs<'ix>, what: &str| -> Found<(Func<'ix>, ChatBuilder)> {
-      let func = funcs.filter(|func| reaches(func)).one(what)?;
+      let (start, tidy) = only(
+         funcs
+            .iter()
+            .filter_map(|func| {
+               match tidy_of(func)[..] {
+                  [tidy] => Some((func.start, tidy)),
+                  _ => None,
+               }
+            })
+            .collect(),
+         what,
+      )?;
+      let func = ix.func(start)?;
       let args = crate::locate::stack_arity(ix, &func).unwrap_or(4);
       if args > CHAT_ARGS {
-         return Err(format!("{what} {:#x} takes {args} arguments", func.start));
+         return Err(format!("{what} {start:#x} takes {args} arguments"));
       }
       Ok((func, ChatBuilder {
-         func: func.start,
+         func: start,
          args,
+         tidy,
       }))
    };
    let (channel, channel_at) = builder(ix.literal(b"COPY_ID_THREAD"), "channel menu")?;
@@ -929,7 +952,6 @@ pub fn chat_menus<'ix>(ix: &'ix Index<'ix>, layout: &MenuLayout) -> Found<ChatMe
       ));
    }
    Ok(ChatMenus {
-      tidy,
       channel: channel_at,
       group_dm: group_dm_at,
       user: user_at,
