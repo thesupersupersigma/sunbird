@@ -805,13 +805,41 @@ fn decode_eq_layout(
 pub struct SceneDraw {
    /// `WgpuRenderer::draw` (Linux), `DirectXRenderer::draw` (Windows), or
    /// `MetalRenderer::draw` (macOS), taking `(renderer, scene, ...)`.
-   pub draw:    usize,
+   pub draw:       usize,
    /// Byte offset of `Vec<Quad>` (`cap`, `ptr`, `len`) inside `gpui::Scene`.
-   pub quads:   usize,
+   pub quads:      usize,
    /// Byte offset of `Vec<Shadow>` inside `gpui::Scene`, where the binary
    /// names it in its scene-size panic and confirms the `Shadow` layout.
-   pub shadows: Option<usize>,
+   pub shadows:    Option<usize>,
+   /// Byte offset of `Vec<PolychromeSprite>` inside `gpui::Scene`, where the
+   /// draw reads it, strides it by [`SPRITE_SIZE`] and the DirectX shader's
+   /// reflection confirms the sprite fields (Windows only).
+   #[serde(default)]
+   pub polychrome: Option<usize>,
 }
+
+const QUAD_SIZE: usize = 160;
+
+/// `PolychromeSprite`'s size and fields on Windows, which `scene_draw` checks
+/// against the shader's reflection (not Zed's `repr(C)` order).
+pub const SPRITE_SIZE: usize = 0x60;
+/// `grayscale`, a `u32` the pixel shader reads as a bool.
+pub const SPRITE_GRAYSCALE: usize = 0x28;
+/// `opacity`, an `f32`.
+pub const SPRITE_OPACITY: usize = 0x2C;
+/// `bounds`, `[x, y, w, h]` in window pixels.
+pub const SPRITE_BOUNDS: usize = 0x30;
+/// The shader's `$Element` members for a `PolychromeSprite`.
+const SPRITE_FIELDS: &[(&[u8], u32)] = &[
+   (b"order", 0),
+   (b"pad", 4),
+   (b"tile", 8),
+   (b"grayscale", 0x28),
+   (b"opacity", 0x2C),
+   (b"bounds", 0x30),
+   (b"content_mask", 0x40),
+   (b"corner_radii", 0x50),
+];
 
 /// Locates the GPUI renderer's `draw(&mut self, scene: &Scene)` and
 /// `Scene::quads` across Windows, Linux, and macOS.
@@ -888,15 +916,13 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
       if lens.len() == names.len()
          && let Some(quads) = lens[quad_idx].checked_sub(0x10)
       {
-         matched.push((
-            quads,
-            shadow_idx.and_then(|idx| lens[idx].checked_sub(0x10)),
-         ));
+         let at = |idx: Option<usize>| idx.and_then(|idx| lens[idx].checked_sub(0x10));
+         matched.push((quads, at(shadow_idx), at(piece_idx(b"poly"))));
       }
    }
    matched.sort_unstable();
    matched.dedup();
-   let (quads, shadows) = one("Scene::quads offset", &matched)?;
+   let (quads, shadows, polychrome) = one("Scene::quads offset", &matched)?;
 
    let draw = formatter.callers().one("renderer draw")?;
    // `draw` must read `Scene::quads` `ptr` or `len` through a register or
@@ -914,28 +940,32 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    }
    let mut candidates = draw.calls();
    candidates.push(draw.start);
-   let strided = candidates.into_iter().any(|addr| {
-      let Ok(func) = ix.func(addr) else {
-         return false;
-      };
-      if ix.isa == Isa::Aarch64 {
-         return find_arm64_quads_offset(ix, func) == Some(quads);
-      }
-      ix.image
-         .read(func.start, func.end - func.start)
-         .is_some_and(|body| has_x64_quad_stride(body, func.start as u64))
-   });
-   if !strided {
+   let strided = |size: usize| {
+      candidates.iter().any(|&addr| {
+         let Ok(func) = ix.func(addr) else {
+            return false;
+         };
+         if ix.isa == Isa::Aarch64 {
+            return size == QUAD_SIZE && find_arm64_quads_offset(ix, func) == Some(quads);
+         }
+         ix.image
+            .read(func.start, func.end - func.start)
+            .is_some_and(|body| has_x64_stride(body, func.start as u64, size))
+      })
+   };
+   if !strided(QUAD_SIZE) {
       return Err("renderer draw never scales quad indices by 160 bytes".to_owned());
    }
    verify_quad_layout(ix)?;
-   let shadows = shadows.filter(|&at| {
-      isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
-   });
+   let read = |at: usize| isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8]));
+   let shadows = shadows.filter(|&at| read(at) && shadow_layout_confirmed(ix));
+   let polychrome = polychrome
+      .filter(|&at| read(at) && strided(SPRITE_SIZE) && reflects_layout(ix, SPRITE_FIELDS));
    Ok(SceneDraw {
       draw: draw.start,
       quads,
       shadows,
+      polychrome,
    })
 }
 
@@ -1167,7 +1197,9 @@ fn reflects_layout(ix: &Index<'_>, fields: &[(&[u8], u32)]) -> bool {
    })
 }
 
-fn has_x64_quad_stride(code: &[u8], ip: u64) -> bool {
+/// Whether `code` scales an index by `size`, a multiple of 32 bytes: `imul`
+/// by it, or `lea r, [r + r * (size / 32 - 1)]` next to `shl r, 5`.
+fn has_x64_stride(code: &[u8], ip: u64, size: usize) -> bool {
    use iced_x86::{
       Decoder,
       DecoderOptions,
@@ -1188,12 +1220,12 @@ fn has_x64_quad_stride(code: &[u8], ip: u64) -> bool {
                   ins.op2_kind(),
                   OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate32
                )
-               && ins.immediate(2) == 160 =>
+               && usize::try_from(ins.immediate(2)) == Ok(size) =>
          {
             return true;
          },
          Mnemonic::Lea
-            if ins.memory_index_scale() == 4
+            if usize::try_from(ins.memory_index_scale()) == Ok(size / 32 - 1)
                && ins.memory_base() != Register::None
                && ins.memory_base() == ins.memory_index()
                && ins.memory_displacement64() == 0 =>
@@ -1262,6 +1294,7 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
       draw: draw.start,
       quads,
       shadows: None,
+      polychrome: None,
    })
 }
 

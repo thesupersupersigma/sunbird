@@ -180,9 +180,11 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return DrawRet(0, 0);
       };
-      // SAFETY: `a1` (`rsi` or `x1`) is `&Scene`; `_guard` restores radii on
-      // exit.
+      // SAFETY: `a1` (`rsi` or `x1`) is `&Scene`; `_guard` restores radii and
+      // `_gray` the sprites' grayscale flags on exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
+      // SAFETY: as above.
+      let _gray = unsafe { crate::grayscale::gray_scene(a1) };
       // SAFETY: forwarding all six register arguments to `orig`.
       unsafe { orig(a0, a1, a2, a3, a4, a5) }
    }
@@ -208,8 +210,11 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return 0;
       };
-      // SAFETY: `a1` (`rdx`) is `&Scene`; `_guard` restores radii on exit.
+      // SAFETY: `a1` (`rdx`) is `&Scene`; `_guard` restores radii and
+      // `_gray` the sprites' grayscale flags on exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
+      // SAFETY: as above.
+      let _gray = unsafe { crate::grayscale::gray_scene(a1) };
       // SAFETY: forwarding Win64 register arguments to `orig`.
       unsafe { orig(a0, a1, a2, a3) }
    }
@@ -235,8 +240,11 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return;
       };
-      // SAFETY: `a1` (`x1`) is `&Scene`; `_guard` restores radii on exit.
+      // SAFETY: `a1` (`x1`) is `&Scene`; `_guard` restores radii and `_gray`
+      // the sprites' grayscale flags on exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
+      // SAFETY: as above.
+      let _gray = unsafe { crate::grayscale::gray_scene(a1) };
       // SAFETY: forwarding `(renderer, scene)` to `orig`.
       unsafe { orig(a0, a1) };
    }
@@ -257,6 +265,8 @@ pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>
    match unsafe { image.hook_entry(found.draw, abi::draw_detour as *const () as usize) } {
       Ok(trampoline) => {
          abi::set_orig(trampoline);
+         // Off where the locator finds no sprite list (Linux and macOS).
+         crate::grayscale::set_scene(&found);
          log::info!(
             "desktop themes: hooked renderer draw @ {:#x} for --radius-scale (quads +{:#x})",
             found.draw,

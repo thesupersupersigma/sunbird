@@ -36,6 +36,10 @@ pub trait DesktopOs {
    /// Whether the primary mouse button is down right now, where the OS says.
    fn primary_held() -> Option<bool>;
 
+   /// The pointer in client pixels of the Discord window under it, the space
+   /// GPUI's scene bounds use, or `None` over another app or where unknown.
+   fn cursor() -> Option<[f32; 2]>;
+
    /// Called on the UI thread before a double click reaches plugins.
    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
 }
@@ -95,6 +99,17 @@ mod windows {
       fn GetAsyncKeyState(key: i32) -> i16;
       fn GetKeyState(key: i32) -> i16;
       fn GetSystemMetrics(index: i32) -> i32;
+      fn GetCursorPos(point: *mut Point) -> i32;
+      fn WindowFromPoint(point: Point) -> isize;
+      fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+      fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
+   }
+
+   #[repr(C)]
+   #[derive(Clone, Copy)]
+   struct Point {
+      x: i32,
+      y: i32,
    }
 
    pub struct Windows;
@@ -154,6 +169,29 @@ mod windows {
          // SAFETY: no preconditions.
          let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
          Some(state < 0)
+      }
+
+      #[expect(
+         clippy::cast_precision_loss,
+         reason = "client pixels are far below 2^24"
+      )]
+      fn cursor() -> Option<[f32; 2]> {
+         const GA_ROOT: u32 = 2;
+         let mut point = Point { x: 0, y: 0 };
+         let mut pid = 0u32;
+         // SAFETY: Win32 queries writing only into the locals passed.
+         unsafe {
+            if GetCursorPos(&raw mut point) == 0 {
+               return None;
+            }
+            // The foreground window can be another one of Discord's.
+            let hwnd = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+            if hwnd == 0 || pid != std::process::id() || ScreenToClient(hwnd, &raw mut point) == 0 {
+               return None;
+            }
+         }
+         Some([point.x as f32, point.y as f32])
       }
    }
 
@@ -715,6 +753,10 @@ mod linux {
       fn primary_held() -> Option<bool> {
          None
       }
+
+      fn cursor() -> Option<[f32; 2]> {
+         None
+      }
    }
 }
 
@@ -832,6 +874,10 @@ mod macos {
       }
 
       fn primary_held() -> Option<bool> {
+         None
+      }
+
+      fn cursor() -> Option<[f32; 2]> {
          None
       }
    }
