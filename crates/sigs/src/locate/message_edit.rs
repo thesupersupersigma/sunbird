@@ -12,6 +12,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Native,
       Op,
    },
    locate::stack_arity,
@@ -20,8 +21,9 @@ use crate::{
 /// The up arrow's pick of the message to edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EditLast {
-   /// The call in the "last editable message" query, `(message, user) ->
-   /// bool`, made on each message newest first until one answers true.
+   /// The call to the editable test, `(message, user) -> bool`, in the
+   /// "last editable message" query's find closure, made on each message
+   /// newest first until one answers true.
    pub site:    usize,
    /// Where the message id sits past the pointer the test gets.
    pub message: usize,
@@ -38,57 +40,53 @@ pub struct EditedMarker {
    pub body_site: usize,
 }
 
-/// Source files of the chat's edit actions (`chat::EditLastMessage`).
-const EDIT_ACTIONS: &str = "chat/actions/edit.rs";
-/// Intermediate functions between an edit action and the query are lock and
-/// host thunks of a few dozen bytes.
+/// The chat host's file. Its `last_editable_message` method locks the host,
+/// runs the query and reads the id off the message it returns.
+const HOST: &str = "chat_host.rs";
+/// That method and the functions between the query and its find closure (a
+/// chained reverse iterator) are a few dozen bytes each.
 const THUNK: usize = 0x400;
-/// The query is reached through two of them.
+/// The find closure sits three calls below the query on 2383.
 const DEPTH: usize = 3;
 /// The editable test only reads fields of the message.
 const LEAF: usize = 0x100;
-/// Steps after the test within which its answer branches back up the loop
-/// (two argument moves for the next round, a test and the branch on 2208).
-const LOOP_BACK: usize = 6;
-/// Steps after the test within which the query reads the id of the message it
-/// took.
-const REACH: usize = 32;
+/// Steps around a call within which its argument is set up or its answer
+/// read.
+const NEAR: usize = 4;
 const MARKER: &[u8] = b"message-edited-";
 /// The marker naming function is a couple hundred bytes, the body thousands.
 const NAMER: usize = 0x200;
 
-/// The query's call to the editable test, found below the edit actions.
+/// The query's call to the editable test, found below the chat host's
+/// `last_editable_message`.
 ///
-/// The query walks a channel's messages newest first, passing `&entry +
-/// offset` to a small leaf test in the first argument register, and once one
-/// answers true reads the id off the same entry at a larger offset.
+/// That method, a small function of the host's file, calls the query and reads
+/// the id off the message it returns. The query walks a channel's messages
+/// newest first through a find closure, which passes the message to a small
+/// leaf test in the first argument register and returns that message when it
+/// answers true.
 pub fn edit_last(ix: &Index<'_>) -> Found<EditLast> {
    let message = ix.isa.arg(0).ok_or("no first argument register")?;
-   let mut seen = HashSet::new();
-   let mut level = ix.source(EDIT_ACTIONS).iter().copied().collect::<Vec<_>>();
-   if level.is_empty() {
-      return Err(format!("nothing references {EDIT_ACTIONS}"));
+   let methods = ix.source(HOST);
+   if methods.is_empty() {
+      return Err(format!("nothing references {HOST}"));
    }
    let mut found = Vec::new();
-   for depth in 0..=DEPTH {
-      let mut next = Vec::new();
-      for func in level {
-         if !seen.insert(func.start) {
+   for method in methods.iter().filter(|f| f.size() <= THUNK) {
+      let steps = method.steps();
+      for (at, step) in steps.iter().enumerate() {
+         let Op::Call(query) = step.op else {
             continue;
-         }
-         found.extend(picks_in(ix, func, message));
-         if depth < DEPTH {
-            next.extend(
-               func
-                  .calls()
-                  .into_iter()
-                  .filter_map(|callee| ix.function(callee))
-                  .filter(|callee| callee.start != func.start)
-                  .filter(|callee| depth + 1 == DEPTH || callee.size() <= THUNK),
-            );
-         }
+         };
+         let Some(id) = returned_field(ix, &steps[at + 1..]) else {
+            continue;
+         };
+         found.extend(
+            finds_below(ix, query, message)
+               .into_iter()
+               .map(|site| EditLast { site, message: id }),
+         );
       }
-      level = next;
    }
    found.sort_unstable_by_key(|pick| pick.site);
    found.dedup();
@@ -98,52 +96,81 @@ pub fn edit_last(ix: &Index<'_>) -> Found<EditLast> {
    }
 }
 
-/// Each call in `func` to a leaf test of `&base[k]` whose false answer
-/// branches back up a loop, followed by a load of `base[x]`, `x > k`.
-fn picks_in(ix: &Index<'_>, func: Func<'_>, message: crate::index::Reg) -> Vec<EditLast> {
+/// The offset of the first 8-byte field `steps` read off a call's returned
+/// pointer, before the next call or anything else writes the return register.
+fn returned_field(ix: &Index<'_>, steps: &[crate::index::Step]) -> Option<usize> {
+   let ret = ix.isa.ret();
+   for step in steps.iter().take(NEAR) {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } if base == ret && offset > 0 => return Some(offset.unsigned_abs()),
+         Op::Call(_) | Op::Jump(_) | Op::Ret => return None,
+         _ if step.writes & 1 << ret != 0 => return None,
+         _ => {},
+      }
+   }
+   None
+}
+
+/// The find closures' test calls within [`DEPTH`] small calls below `query`.
+fn finds_below(ix: &Index<'_>, query: usize, message: crate::index::Reg) -> Vec<usize> {
+   let mut seen = HashSet::new();
+   let mut level = ix.func(query).into_iter().collect::<Vec<_>>();
+   let mut sites = Vec::new();
+   for depth in 0..=DEPTH {
+      let mut next = Vec::new();
+      for func in level {
+         if func.size() > THUNK || !seen.insert(func.start) {
+            continue;
+         }
+         sites.extend(find_calls(ix, func, message));
+         if depth < DEPTH {
+            next.extend(func.calls().into_iter().filter_map(|callee| ix.func(callee).ok()));
+         }
+      }
+      level = next;
+   }
+   sites
+}
+
+/// Each call in `func` to a leaf test of the message in a callee-saved
+/// register, whose answer conditionally moves into the return register: a
+/// find closure handing back the message the test took.
+fn find_calls(ix: &Index<'_>, func: Func<'_>, message: crate::index::Reg) -> Vec<usize> {
+   use iced_x86::Mnemonic;
+   let ret = ix.isa.ret();
    let steps = func.steps();
-   let mut picks = Vec::new();
+   let mut sites = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       let Op::Call(test) = step.op else {
          continue;
       };
-      let Some((base, entry)) = steps[..at].iter().rev().take(4).find_map(|s| {
+      let held = steps[..at].iter().rev().take(NEAR).find_map(|s| {
          match s.op {
-            Op::Offset { reg, base, offset } if reg == message && offset >= 0 => {
-               Some((base, offset))
-            },
-            _ => None,
-         }
-      }) else {
-         continue;
-      };
-      // A false answer moves on to the next message, back up the loop.
-      let loops = steps[at + 1..]
-         .iter()
-         .take(LOOP_BACK)
-         .any(|s| matches!(s.op, Op::Branch(to) if to < step.at && to >= func.start));
-      if !loops || !is_leaf_test(ix, test, message) {
-         continue;
-      }
-      let id = steps[at + 1..].iter().take(REACH).find_map(|s| {
-         match s.op {
-            Op::Load {
-               base: from,
-               offset,
-               size: 8,
-               ..
-            } if from == base && offset > entry => Some(offset - entry),
+            Op::Move { dst, src } if dst == message => Some(src),
             _ => None,
          }
       });
-      if let Some(id) = id {
-         picks.push(EditLast {
-            site:    step.at,
-            message: id.unsigned_abs(),
-         });
+      let Some(held) = held else {
+         continue;
+      };
+      let kept = ix.isa.caller_saved() & 1 << held == 0;
+      let picks = steps[at + 1..].iter().take(NEAR).any(|s| {
+         s.writes & 1 << ret != 0
+            && matches!(
+               s.native,
+               Native::X86(Mnemonic::Cmovne | Mnemonic::Cmove)
+            )
+      });
+      if kept && picks && is_leaf_test(ix, test, message) {
+         sites.push(step.at);
       }
    }
-   picks
+   sites
 }
 
 /// Whether `start` is a small function that calls nothing and opens by
