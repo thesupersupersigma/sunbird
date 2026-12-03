@@ -1451,6 +1451,7 @@ pub enum Mounted {
    Button(u64),
    Shortcut(u64),
    DoubleTap(u64),
+   MessageItems(u64),
    Page(u64),
    FolderIcon(u64),
 }
@@ -1477,6 +1478,7 @@ impl Drop for Mounted {
             }
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
+         Self::MessageItems(id) => actions::remove_item_filter(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -2055,6 +2057,15 @@ impl ui::Host for Guest {
       action: ui::MessageAction,
    ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
       self.add_action(tag, action)
+   }
+
+   fn hide_message_items(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_item_filter(id, self.session.clone(), tag)?;
+      self
+         .table
+         .push(Mounted::MessageItems(id))
+         .map_err(|_| ui::UiError::Failed)
    }
 
    fn current_place(&mut self) -> Place {

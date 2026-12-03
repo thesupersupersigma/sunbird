@@ -2,10 +2,10 @@
 //! the derives expand to paths through this crate, so a plugin's
 //! `wit-bindgen` and allocator always match the SDK's.
 //!
-//! The interface passes gateway events, tweaks, API endpoints, mount slots and
-//! decoration places by name, so a new one never changes it and plugins built
-//! before it keep loading. [`Event`], [`Tweak`], [`Api`], [`Slot`] and
-//! [`Decoration`] type the names this SDK knows.
+//! The interface passes gateway events, tweaks, API endpoints, mount slots,
+//! decoration places and message menu rows by name, so a new one never changes
+//! it and plugins built before it keep loading. [`Event`], [`Tweak`], [`Api`],
+//! [`Slot`], [`Decoration`] and [`MessageItem`] type the names this SDK knows.
 
 pub use sunbird_sdk_macros::{
    Choice,
@@ -148,6 +148,27 @@ names! {
       HeaderActions = "header-actions",
       ServerList = "server-list",
       SettingsPage = "settings-page",
+   }
+}
+
+names! {
+   /// Discord's own message menu rows by id, for `hidden_message_items`. Any other id Discord
+   /// gives a row works too.
+   MessageItem {
+      Edit = "edit",
+      Reply = "reply",
+      Forward = "forward",
+      /// Create Thread.
+      Thread = "thread",
+      /// Pin and Unpin.
+      Pin = "pin",
+      Delete = "delete",
+      MarkUnread = "mark-unread",
+      Apps = "apps",
+      /// Save for later.
+      Bookmark = "bookmark",
+      /// Create and edit reminders.
+      Reminder = "reminder",
    }
 }
 

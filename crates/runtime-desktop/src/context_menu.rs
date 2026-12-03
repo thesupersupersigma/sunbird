@@ -5,7 +5,8 @@
 //! right-click context menu and the `...` message action popover), reads
 //! `message_id` and `channel_id` from the input before Discord consumes it,
 //! and appends a native `MenuItem::Separator` plus each visible plugin
-//! `MenuItem::Action` with a native `Rc<dyn Fn>` click callback.
+//! `MenuItem::Action` with a native `Rc<dyn Fn>` click callback. It also drops
+//! the built-in items plugins hide (`ui.hide-message-items`).
 
 use std::{
    collections::{
@@ -21,6 +22,7 @@ use std::{
       PoisonError,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -33,6 +35,7 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::{
    ChoiceSpec,
    IconSpec,
+   UiRefusal,
    WasmAction,
    WasmTab,
 };
@@ -82,6 +85,7 @@ type WithIdFn =
 type WithIconFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u16) -> *mut RawMenuItem;
 type WithColorFn = unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, u8) -> *mut RawMenuItem;
 type VecPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
+type ItemDropFn = unsafe extern "C" fn(*mut u8);
 
 struct MenuSymbols {
    /// x86's [`BuildMenuFn`]; arm64 keeps its own in `arm64::ORIG`.
@@ -102,6 +106,8 @@ struct MenuSymbols {
    id_offset:         Option<usize>,
    /// Without it, plugin submenus show their items inline.
    submenu:           Option<SubmenuLayout>,
+   /// `drop_in_place::<MenuItem>`. Without it, no built-in item is hidden.
+   item_drop:         Option<ItemDropFn>,
 }
 
 // SAFETY: function pointers and plain struct offsets into `Discord.exe`.
@@ -136,6 +142,8 @@ pub enum Owner {
 }
 
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Whether a wasm plugin hides built-in items.
+static HIDING: AtomicBool = AtomicBool::new(false);
 static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 static JS_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
@@ -534,6 +542,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          layout:            menu.layout,
          id_offset:         None,
          submenu:           submenu(ix),
+         item_drop:         item_drop(ix),
       }
    };
    let syms = MenuSymbols {
@@ -569,7 +578,9 @@ unsafe extern "C" fn build_context_menu_detour(
 
    // Read `message_id` and `channel_id` BEFORE calling `orig_build`, because
    // `MessageContextMenu` takes `input` by value and drops it before returning.
-   let wanted = ACTIVE_COUNT.load(Ordering::Acquire) > 0 || double_click::pending();
+   let wanted = ACTIVE_COUNT.load(Ordering::Acquire) > 0
+      || HIDING.load(Ordering::Acquire)
+      || double_click::pending();
    let (message_id, channel_id) = if wanted && !input.is_null() {
       // SAFETY: `input` is a live `MessageContextMenuInput`; offsets were
       // decoded from `MessageContextMenu` and its permission check callee.
@@ -615,7 +626,13 @@ unsafe extern "C" fn build_context_menu_detour(
       return out;
    }
 
-   if message_id == 0 || sret.is_null() || ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+   if message_id == 0 || sret.is_null() {
+      return out;
+   }
+   if HIDING.load(Ordering::Acquire) {
+      let _ = std::panic::catch_unwind(|| hide_items(syms, sret, message_id, channel_id));
+   }
+   if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
       return out;
    }
 
@@ -661,6 +678,148 @@ pub fn menu_message(id: u64) -> Option<String> {
       .as_ref()
       .filter(|(held, ..)| *held == id)
       .map(|(.., json)| json.clone())
+}
+
+/// Discord's `drop_in_place::<MenuItem>`, which hiding items needs.
+fn item_drop(ix: &crate::located::LazyIndex<'_>) -> Option<ItemDropFn> {
+   let func = crate::located::MENU_ITEM_DROP
+      .get(ix)
+      .inspect_err(|err| log::warn!("desktop context menu: {err}, built-in items stay"))
+      .ok()?;
+   // SAFETY: located as `drop_in_place::<MenuItem>`, which takes the item.
+   Some(unsafe { std::mem::transmute::<usize, ItemDropFn>(func) })
+}
+
+/// Turns hiding built-in items on or off, refused when this build's items
+/// can't be told apart or dropped.
+pub fn hide_items_on(on: bool) -> Result<(), UiRefusal> {
+   let can = MENU_SYMS
+      .get()
+      .is_some_and(|syms| syms.item_drop.is_some() && syms.id_offset.is_some());
+   if on && !can {
+      return Err(UiRefusal::NotFoundInThisBuild);
+   }
+   HIDING.store(on, Ordering::Release);
+   Ok(())
+}
+
+/// The ids plugins hide on the last message asked about, and when.
+static HIDDEN: Mutex<Option<(u64, std::time::Instant, Vec<String>)>> = Mutex::new(None);
+
+/// The ids plugins hide on `message`, asked again only past
+/// [`MENU_MESSAGE_FRESH`] since GPUI rebuilds an open menu every frame.
+fn hidden_ids(message: u64, channel: u64) -> Vec<String> {
+   if let Some((_, _, ids)) = HIDDEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|(held, at, _)| *held == message && at.elapsed() < MENU_MESSAGE_FRESH)
+   {
+      return ids.clone();
+   }
+   let ids = phoenix_runtime::wasm_hidden_message_items(&message_json(message, channel));
+   *HIDDEN.lock().unwrap_or_else(PoisonError::into_inner) =
+      Some((message, std::time::Instant::now(), ids.clone()));
+   ids
+}
+
+/// The id `with_id` gave `item`, an action or a submenu, when it's inline.
+fn item_id<'a>(syms: &MenuSymbols, item: &'a [u8]) -> Option<&'a [u8]> {
+   let at = &syms.layout;
+   let tag = u64::from_le_bytes(item.get(..8)?.try_into().ok()?);
+   // Both keep their props whole, so the id sits as far into them.
+   let props = if tag == at.action_tag {
+      at.props
+   } else {
+      syms.submenu.filter(|submenu| submenu.tag == tag)?.props
+   };
+   let id_at = (syms.id_offset? + props).checked_sub(at.props)?;
+   let len = usize::from(*item.get(id_at)?);
+   item.get(id_at + 1..id_at + 1 + len)
+}
+
+/// Drops the items of `vec` plugins hide on `message`, then the separators
+/// that leaves doubled or at either end.
+fn hide_items(syms: &MenuSymbols, vec: *mut RawMenuVec, message: u64, channel: u64) {
+   if syms.item_drop.is_none() {
+      return;
+   }
+   let hidden = hidden_ids(message, channel);
+   if !hidden.is_empty() {
+      drop_hidden(syms, vec, &hidden);
+   }
+}
+
+/// [`hide_items`] with the ids to hide.
+fn drop_hidden(syms: &MenuSymbols, vec: *mut RawMenuVec, hidden: &[String]) {
+   let Some(drop_item) = syms.item_drop else {
+      return;
+   };
+   let hides = |item: &[u8]| {
+      item_id(syms, item).is_some_and(|id| hidden.iter().any(|hide| hide.as_bytes() == id))
+   };
+   // SAFETY: `vec` is the `Vec<MenuItem>` the builder just returned.
+   if unsafe { retain_items(syms, drop_item, vec, |item, _| !hides(item)) } == 0 {
+      return;
+   }
+   let Some(separator) = syms.separator_tag else {
+      return;
+   };
+   let is_separator = |item: &[u8]| item.get(..8) == Some(&separator.to_le_bytes()[..]);
+   // SAFETY: as above.
+   unsafe {
+      retain_items(syms, drop_item, vec, |item, last| {
+         !is_separator(item) || last.is_some_and(|last| !is_separator(last))
+      });
+      let size = syms.layout.size;
+      let len = (*vec).len;
+      if len > 0 {
+         let last = (*vec).ptr.cast::<u8>().add((len - 1) * size);
+         if is_separator(std::slice::from_raw_parts(last, size)) {
+            drop_item(last);
+            (*vec).len = len - 1;
+         }
+      }
+   }
+}
+
+/// Keeps the items of `vec` that `keep` takes, given each one and the last
+/// one kept, in order, and drops the rest. How many it dropped.
+///
+/// # Safety
+///
+/// `vec` is a live `Vec<MenuItem>` of `syms.layout`, and `drop_item` drops one.
+unsafe fn retain_items(
+   syms: &MenuSymbols,
+   drop_item: ItemDropFn,
+   vec: *mut RawMenuVec,
+   mut keep: impl FnMut(&[u8], Option<&[u8]>) -> bool,
+) -> usize {
+   let size = syms.layout.size;
+   // SAFETY: the caller's `vec` holds `len` items `size` bytes apart; each
+   // kept one moves down into a slot already dropped or moved from, so no
+   // item is dropped twice or lost.
+   unsafe {
+      let base = (*vec).ptr.cast::<u8>();
+      let len = (*vec).len;
+      let mut kept = 0_usize;
+      for index in 0..len {
+         let item = base.add(index * size);
+         let last = kept
+            .checked_sub(1)
+            .map(|last| std::slice::from_raw_parts(base.add(last * size), size));
+         if keep(std::slice::from_raw_parts(item, size), last) {
+            if kept != index {
+               ptr::copy_nonoverlapping(item, base.add(kept * size), size);
+            }
+            kept += 1;
+         } else {
+            drop_item(item);
+         }
+      }
+      (*vec).len = kept;
+      len - kept
+   }
 }
 
 fn append_plugin_actions(
@@ -939,6 +1098,7 @@ mod arm64 {
 
    use super::{
       ACTIVE_COUNT,
+      HIDING,
       MENU_SYMS,
       MenuSymbols,
       RawMenuVec,
@@ -1019,6 +1179,7 @@ mod arm64 {
             layout:            menu.layout,
             id_offset:         None,
             submenu:           super::submenu(ix),
+            item_drop:         super::item_drop(ix),
          }
       };
       syms.id_offset = super::inline_id_offset(&syms);
@@ -1043,7 +1204,8 @@ mod arm64 {
    ) -> RawMenuVec {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
       let active = ACTIVE_COUNT.load(Ordering::Acquire) > 0;
-      let wanted = active || crate::double_click::pending();
+      let hiding = HIDING.load(Ordering::Acquire);
+      let wanted = active || hiding || crate::double_click::pending();
       // The input is consumed by the builder, so its ids are read first.
       let ids = match (IDS.get(), input.is_null(), wanted) {
          (Some(&(id_at, channel_at, message_at)), false, true) => {
@@ -1059,7 +1221,7 @@ mod arm64 {
                      .read_unaligned(),
                )
             };
-            if active && snowflake(id) && !message.is_null() {
+            if (active || hiding) && snowflake(id) && !message.is_null() {
                // SAFETY: the input holds the live `&Message` the menu is for.
                unsafe { super::remember_message(message, id) };
             }
@@ -1082,6 +1244,11 @@ mod arm64 {
          if crate::double_click::hidden(message) {
             out.len = 0;
             return out;
+         }
+         if hiding {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+               super::hide_items(syms, &raw mut out, message, channel);
+            }));
          }
          if active {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1164,4 +1331,110 @@ fn press_item(
    // SAFETY: `vec` is the builder's `Vec<MenuItem>`, whose items stay allocated.
    unsafe { (*vec).len = 0 };
    true
+}
+
+#[cfg(test)]
+mod tests {
+   use std::cell::RefCell;
+
+   use super::*;
+
+   const SIZE: usize = 0x40;
+   const MARK: usize = 0x38;
+
+   thread_local! {
+      static DROPPED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+   }
+
+   unsafe extern "C" fn record(item: *mut u8) {
+      // SAFETY: the test's items are `SIZE` bytes.
+      let mark = unsafe { *item.add(MARK) };
+      DROPPED.with_borrow_mut(|dropped| dropped.push(mark));
+   }
+
+   unsafe extern "C" fn unused() -> *mut u8 {
+      unreachable!()
+   }
+
+   fn syms() -> MenuSymbols {
+      // SAFETY: `drop_hidden` never calls the constructors.
+      unsafe {
+         MenuSymbols {
+            orig_build:        None,
+            msg_ptr_offset:    0,
+            msg_id_offset:     0,
+            channel_id_offset: 0,
+            props_new:         std::mem::transmute::<*const (), PropsNewFn>(unused as *const ()),
+            with_id:           std::mem::transmute::<*const (), WithIdFn>(unused as *const ()),
+            with_icon:         std::mem::transmute::<*const (), WithIconFn>(unused as *const ()),
+            with_color:        None,
+            vec_push:          std::mem::transmute::<*const (), VecPushFn>(unused as *const ()),
+            separator_tag:     Some(4),
+            layout:            MenuLayout {
+               size:         SIZE,
+               props:        0x10,
+               props_size:   0x20,
+               action_tag:   2,
+               on_click:     0x8,
+               on_click_tag: 0,
+            },
+            id_offset:         Some(0x14),
+            submenu:           Some(SubmenuLayout {
+               tag:        1,
+               builder:    8,
+               kind:       0x10,
+               kind_value: 2,
+               props:      0x18,
+               props_size: 0x20,
+            }),
+            item_drop:         Some(record),
+         }
+      }
+   }
+
+   /// An item tagged `tag` with id `id`, `mark` telling it apart.
+   fn item(tag: u64, id: &str, mark: u8) -> [u8; SIZE] {
+      let mut item = [0; SIZE];
+      item[..8].copy_from_slice(&tag.to_le_bytes());
+      let at = if tag == 1 { 0x1C } else { 0x14 };
+      item[at] = u8::try_from(id.len()).unwrap();
+      item[at + 1..at + 1 + id.len()].copy_from_slice(id.as_bytes());
+      item[MARK] = mark;
+      item
+   }
+
+   fn marks(items: &[[u8; SIZE]], hidden: &[&str]) -> Vec<u8> {
+      let mut items = items.to_vec();
+      let mut vec = RawMenuVec {
+         cap: items.len(),
+         ptr: items.as_mut_ptr().cast(),
+         len: items.len(),
+      };
+      let hidden = hidden.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+      drop_hidden(&syms(), &raw mut vec, &hidden);
+      items[..vec.len].iter().map(|item| item[MARK]).collect()
+   }
+
+   #[test]
+   fn hidden_items_and_their_separators_drop() {
+      let items = [
+         item(2, "copy", 1),
+         item(4, "", 2),
+         item(2, "edit", 3),
+         item(4, "", 4),
+         item(1, "reminder", 5),
+         item(2, "copy-id", 6),
+         item(4, "", 7),
+         item(2, "delete", 8),
+      ];
+      assert_eq!(marks(&items, &["edit", "reminder", "delete"]), [1, 2, 6]);
+      assert_eq!(DROPPED.take(), [3, 5, 8, 4, 7]);
+   }
+
+   #[test]
+   fn nothing_hidden_keeps_every_item() {
+      let items = [item(4, "", 1), item(2, "reply", 2), item(4, "", 3)];
+      assert_eq!(marks(&items, &["edit"]), [1, 2, 3]);
+      assert_eq!(DROPPED.take(), [0_u8; 0]);
+   }
 }

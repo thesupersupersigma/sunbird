@@ -958,6 +958,10 @@ impl Platform for Desktop {
       Ok(())
    }
 
+   fn hide_message_items(&self, on: bool) -> Result<(), UiRefusal> {
+      context_menu::hide_items_on(on)
+   }
+
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
       if !gpui_theme::is_supported() {
          return Err(LookError::NotOnThisPlatform);

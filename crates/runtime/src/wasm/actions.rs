@@ -255,6 +255,71 @@ const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapMod
    }
 }
 
+/// A plugin asking which of Discord's message menu rows to hide.
+#[derive(Clone)]
+struct ItemFilter {
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+static ITEM_FILTERS: Mutex<Vec<ItemFilter>> = Mutex::new(Vec::new());
+
+/// Holds the list while it turns the platform's hiding on, like [`add_tap`].
+pub(crate) fn add_item_filter(
+   id: u64,
+   session: Weak<Session>,
+   tag: u32,
+) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut filters = lock(&ITEM_FILTERS);
+   if filters.is_empty() {
+      platform.hide_message_items(true).map_err(refusal)?;
+   }
+   filters.push(ItemFilter { id, session, tag });
+   drop(filters);
+   Ok(())
+}
+
+pub(crate) fn remove_item_filter(id: u64) {
+   let mut filters = lock(&ITEM_FILTERS);
+   filters.retain(|filter| filter.id != id);
+   if filters.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.hide_message_items(false);
+   }
+}
+
+/// Every id the plugins hide from `message`'s menu.
+#[must_use]
+pub fn hidden_items(message: &str) -> Vec<String> {
+   let filters = lock(&ITEM_FILTERS).clone();
+   let lease = lease_of(message);
+   let mut hidden = Vec::new();
+   for filter in filters {
+      let Some(session) = filter.session.upgrade() else {
+         continue;
+      };
+      let root = lease.root();
+      let ids = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.message_items.as_ref() else {
+            return Ok(Vec::new());
+         };
+         let message = accessor.with(|mut access| access.get().table.push(root))?;
+         let borrowed = Resource::new_borrow(message.rep());
+         let ids = handler
+            .call_hidden_items(accessor, filter.tag, borrowed)
+            .await;
+         accessor.with(|mut access| access.get().table.delete(message))?;
+         ids
+      });
+      hidden.extend(ids.unwrap_or_default());
+   }
+   lease.end();
+   hidden
+}
+
 fn lease_of(message: &str) -> Lease {
    let parsed = serde_json::from_str::<Json>(message).unwrap_or(Json::Null);
    Lease::new(&Doc::shared(parsed), false)

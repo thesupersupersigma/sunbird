@@ -684,6 +684,12 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Turns hiding Discord's own message menu rows on or off. On, each menu
+   /// asks [`crate::wasm_hidden_message_items`].
+   fn hide_message_items(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Whether wasm plugins take `picker`'s presses, through
    /// [`crate::wasm_emoji_pick`] and [`crate::wasm_sticker_pick`].
    fn pickers(&self, _picker: Picker, _on: bool) {}

@@ -60,6 +60,7 @@ world plugin {
    include with-messages;
    export settings-handler;
    export ui-handler;
+   export message-items-handler;
    export commands-handler;
    export gateway-handler;
    export rewrite-handler;

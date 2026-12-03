@@ -358,6 +358,31 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "message-items-handler",
+         grant:   None,
+         methods: &["hidden_message_items"],
+         items:   quote! {
+            /// Discord's ids of the rows to leave out of `message`'s menu, which
+            /// `sunbird_sdk::MessageItem` names.
+            fn hidden_message_items(
+               _tag: Tag,
+               _message: &#imports::entities::Message,
+            ) -> Vec<String> {
+               Vec::new()
+            }
+         },
+         forward: quote! {
+            impl #handlers::message_items_handler::Guest for SunbirdExports {
+               fn hidden_items(tag: u32, message: &#imports::entities::Message) -> Vec<String> {
+                  Tag::try_from(tag).map_or_else(
+                     |_| Vec::new(),
+                     |tag| <#ty as Plugin>::hidden_message_items(tag, message),
+                  )
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

@@ -554,6 +554,13 @@ pub fn wasm_action_visible(action: u64, message: &str) -> bool {
    wasm::actions::visible(action, message)
 }
 
+/// The ids of Discord's own rows the wasm plugins hide from `message`'s menu,
+/// the message's JSON. Blocks on each plugin in turn.
+#[must_use]
+pub fn wasm_hidden_message_items(message: &str) -> Vec<String> {
+   wasm::actions::hidden_items(message)
+}
+
 /// What a wasm plugin puts in the message box for a press on custom emoji
 /// `emoji` in the picker, `None` to let Discord handle it. Blocks.
 #[must_use]

@@ -229,6 +229,11 @@ interface ui {
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   /// Asks `message-items-handler.hidden-items` as each message menu opens, and leaves out the
+   /// rows of Discord's own it names. Rows go by Discord's ids, like `edit`, which the SDK's
+   /// `MessageItem` names, and stay strings so a new one never changes this interface. Desktop
+   /// only.
+   hide-message-items: func(tag: u32) -> result<mounted, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
    /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
    /// Desktop draws none.
@@ -296,4 +301,13 @@ interface ui-handler {
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
    /// The first plugin to name a gesture has it run. Asked on Discord's UI thread on Desktop.
    double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
+}
+
+/// What `ui.hide-message-items` asks.
+interface message-items-handler {
+   use entities.{message};
+
+   /// The ids of Discord's rows to leave out of `message`'s menu. Ids the menu doesn't have are
+   /// ignored. Asked on Discord's UI thread on Desktop, so it answers from what the plugin knows.
+   hidden-items: func(tag: u32, message: borrow<message>) -> list<string>;
 }
